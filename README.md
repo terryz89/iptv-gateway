@@ -93,7 +93,7 @@ OpenWrt + `python3` + `openssl-util`（安装脚本会自动装）。
 （https://www.right.com.cn/forum/thread-8500468-1-3.html ）及配套项目
 haoshuhu/iptv-gateway 启发；组播/RTSP 转发参考了
 stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
-机顶盒侧 IP STB_IP接口为抓包实测所得，更改需谨慎。
+
 
 本软件仅供自家宽带账号自用，请勿分发账号或商用。MIT 许可。
 
