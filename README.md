@@ -73,7 +73,7 @@ OpenWrt + `python3` + `openssl-util`（安装脚本会自动装）。
 架构思路受恩山论坛天津联通帖子《从零搭建天津联通 IPTV 直播/回看网关》
 （https://www.right.com.cn/forum/thread-8500468-1-3.html）及配套项目
 haoshuhu/iptv-gateway 启发；组播/RTSP 转发参考了
-stackia/rtp2httpd（https://github.com/stackia/rtp2httpd）。
+stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）。
 北京平台的签名接口为 2026-12-27/28 抓包实测所得。
 
 本软件仅供自家宽带账号自用，请勿分发账号或商用。MIT 许可。
