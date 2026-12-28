@@ -10,6 +10,23 @@ OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道
 
 ## 快速开始
 
+### SSH 一条命令安装 / 更新 / 卸载
+
+在软路由 SSH 里执行（自动识别 apk / ipk，下载最新 Release 安装；
+更新就是再运行一次安装命令，配置会保留）：
+
+```sh
+# 安装或更新
+wget -qO- https://raw.githubusercontent.com/terryz89/iptv-gateway/main/install-online.sh | sh
+
+# 卸载（保留配置）
+wget -qO- https://raw.githubusercontent.com/terryz89/iptv-gateway/main/install-online.sh | sh -s -- uninstall
+
+# 卸载并删除配置和数据
+wget -qO- https://raw.githubusercontent.com/terryz89/iptv-gateway/main/install-online.sh | sh -s -- purge
+```
+
+
 先把包传到软路由（LuCI 没有文件管理入口，传不了包；
 地址是软路由局域网 IP、SSH 端口 22、用户 root）。
 Windows PowerShell 示例（软路由以 192.168.8.1 为例）：
@@ -72,10 +89,11 @@ OpenWrt + `python3` + `openssl-util`（安装脚本会自动装）。
 
 ## 致谢
 
-架构思路受恩山论坛天津联通帖子《从零搭建天津联通 IPTV 直播/回看网关》（https://www.right.com.cn/forum/thread-8500468-1-3.html ）
-及配套项目 haoshuhu/iptv-gateway 启发；
-组播/RTSP 转发参考了stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
-平台的签名接口为抓包实测所得
+架构思路受恩山论坛天津联通帖子《从零搭建天津联通 IPTV 直播/回看网关》
+（https://www.right.com.cn/forum/thread-8500468-1-3.html）及配套项目
+haoshuhu/iptv-gateway 启发；组播/RTSP 转发参考了
+stackia/rtp2httpd（https://github.com/stackia/rtp2httpd）。
+北京平台的签名接口为 2026-12-27/28 抓包实测所得。
 
 本软件仅供自家宽带账号自用，请勿分发账号或商用。MIT 许可。
 
