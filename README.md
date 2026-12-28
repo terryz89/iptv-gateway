@@ -6,6 +6,8 @@ OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道
 带局域网 Web 管理页。机顶盒可以关机、网线也不用插软路由
 （要插软路由 eth0 的是光猫），不需要 ADB、不需要拆机。
 
+![LuCI 状态页](docs/images/luci-status.png)
+
 ## 快速开始
 
 先把包传到软路由（LuCI 没有文件管理入口，传不了包；
@@ -73,8 +75,8 @@ OpenWrt + `python3` + `openssl-util`（安装脚本会自动装）。
 架构思路受恩山论坛天津联通帖子《从零搭建天津联通 IPTV 直播/回看网关》
 （https://www.right.com.cn/forum/thread-8500468-1-3.html）及配套项目
 haoshuhu/iptv-gateway 启发；组播/RTSP 转发参考了
-stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）。
-北京平台的签名接口为抓包实测所得。
+stackia/rtp2httpd（https://github.com/stackia/rtp2httpd）。
+北京平台的签名接口为 2026-12-27/28 抓包实测所得。
 
 本软件仅供自家宽带账号自用，请勿分发账号或商用。MIT 许可。
 
