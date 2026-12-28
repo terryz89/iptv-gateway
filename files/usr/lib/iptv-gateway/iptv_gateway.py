@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -1829,7 +1829,7 @@ placeholder="AA:BB:CC:DD:EE:FF"></div>
 <select name="CATCHUP_MODE"><option value="builtin">builtin 内置</option>
 <option value="rtp2httpd">rtp2httpd</option></select></div>
 </div>
-<button type="submit">保存并重启服务</button>
+<button type="submit">保存并应用</button>
 <button type="button" class="ghost" onclick="genToken()">生成新令牌并保存</button>
 <p class="muted" id="cfgmsg"></p></form></div>
 

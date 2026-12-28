@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build release artifacts into ../dist (or $1):
-#   iptv-gateway-1.2.4.tar.gz        source + installer (recommended)
-#   iptv-gateway-1.2.4-r1.apk        apk package (new OpenWrt / Alpine apk)
-#   iptv-gateway_1.2.4_all.ipk       opkg package (older OpenWrt)
+#   iptv-gateway-1.2.5.tar.gz        source + installer (recommended)
+#   iptv-gateway-1.2.5-r1.apk        apk package (new OpenWrt / Alpine apk)
+#   iptv-gateway_1.2.5_all.ipk       opkg package (older OpenWrt)
 #   SHA256SUMS
 #
 # The apk is built with `apk mkpkg`. Set APK_BIN to an apk-tools
@@ -10,7 +10,7 @@
 #   APK_BIN=/path/to/apk.static ./build.sh
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.2.4
+VERSION=1.2.5
 RELEASE=1
 OUT="${1:-../dist}"
 mkdir -p "$OUT"

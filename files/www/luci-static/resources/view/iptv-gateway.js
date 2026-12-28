@@ -174,7 +174,7 @@ return view.extend({
 							ui.addNotification(null, E('p', '保存失败：' + e.message), 'error');
 						});
 					}
-				}, [ '保存并重启服务' ]),
+				}, [ '保存并应用' ]),
 				' ',
 				E('button', {
 					'class': 'btn cbi-button',
