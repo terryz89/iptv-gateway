@@ -4,5 +4,6 @@ dist/
 *.apk
 *.ipk
 *.tar.gz
-bj-iptv.conf
+iptv-gateway.conf
 *.m3u
+bj-iptv.conf

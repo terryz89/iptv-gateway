@@ -1,0 +1,15 @@
+{
+	"luci-app-iptv-gateway": {
+		"description": "Grant access to iptv-gateway LuCI page",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"service": [ "list" ]
+			}
+		}
+	}
+}

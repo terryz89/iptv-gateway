@@ -1,4 +1,4 @@
-# bj-iptv · 北京联通 IPTV 网关（软路由版）
+# IPTV Gateway · 北京联通 IPTV 网关（软路由版）
 
 把北京联通 IPTV 的**直播组播获取 + 回看 + 节目单**做成一个跑在
 OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道与组播地址、
@@ -8,14 +8,12 @@ OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道
 
 ## 快速开始
 
-方法一：可以直接下载apk和ipk软件进行安装
-
-方法二：
-先把包传到软路由（址是软路由局域网 IP、SSH 端口 22、用户 root）。
+先把包传到软路由（LuCI 没有文件管理入口，传不了包；
+地址是软路由局域网 IP、SSH 端口 22、用户 root）。
 Windows PowerShell 示例（软路由以 192.168.8.1 为例）：
 
 ```powershell
-scp "$env:USERPROFILE\Downloads\bj-iptv-1.1.4.tar.gz" root@192.168.8.1:/tmp/
+scp "$env:USERPROFILE\Downloads\iptv-gateway-1.2.0.tar.gz" root@192.168.8.1:/tmp/
 ssh root@192.168.8.1
 ```
 
@@ -24,13 +22,23 @@ WinSCP 同理：主机 192.168.8.1、端口 22、用户 root、协议选 SCP，
 
 ```sh
 cd /tmp
-tar -xzf bj-iptv-1.1.4.tar.gz
-cd bj-iptv-1.1.4
+tar -xzf iptv-gateway-1.2.0.tar.gz
+cd iptv-gateway-1.2.0
 ./install.sh          # 自动装依赖、生成配置和外网令牌、启用服务
-bj-iptv setup         # 填业务账号/密码、STBID、MAC（或用 Web 管理页）
+iptv-gateway setup         # 填业务账号/密码、STBID、MAC（或用 Web 管理页）
 ```
 
-安装包会保留已有 `/etc/bj-iptv/bj-iptv.conf`，不会覆盖账号和令牌。
+也可以直接装安装包（先把包传到软路由 `/tmp/`）：
+
+```sh
+# 新版 OpenWrt（apk 系统）
+apk add --allow-untrusted ./iptv-gateway-1.2.0-r1.apk
+
+# 老版 OpenWrt（opkg 系统）
+opkg install ./iptv-gateway_1.2.0_all.ipk
+```
+
+安装包会保留已有 `/etc/iptv-gateway/iptv-gateway.conf`，不会覆盖账号和令牌。
 
 管理页：`http://192.168.8.1:7090/`（仅局域网）
 家里订阅：`http://192.168.8.1:7090/playlist.m3u`
@@ -72,9 +80,11 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd）。
 
 ## 更新日志
 
+- v1.2.0（2026-12-28）：软件改名为 IPTV Gateway，包名/服务名/配置路径
+  统一改为 iptv-gateway；安装时自动迁移旧版 bj-iptv 配置并停用旧服务。
 - v1.1.4（2026-12-28）：去掉启用勾选框后面的解释文字。
 - v1.1.3（2026-12-28）：Web 管理页和 LuCI 配置增加
-  “启用 bj-iptv”勾选框：勾选启用，取消停用；停用后不登录运营商、
+  “启用 IPTV Gateway”勾选框：勾选启用，取消停用；停用后不登录运营商、
   不提供直播/回看/EPG，管理页保留可随时重新启用。
 - v1.1.2（2026-12-28）：修复管理页订阅地址复制按钮在
   HTTP 局域网页面无法使用 Clipboard API 的问题，增加兼容复制回退

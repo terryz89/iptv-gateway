@@ -1,0 +1,13 @@
+{
+	"admin/services/iptv-gateway": {
+		"title": "IPTV Gateway",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "iptv-gateway"
+		},
+		"depends": {
+			"acl": [ "luci-app-iptv-gateway" ]
+		}
+	}
+}
