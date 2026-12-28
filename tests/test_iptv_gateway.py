@@ -406,6 +406,19 @@ class TestGatewayIntegration(unittest.TestCase):
         _s, html = self.get("/")
         self.assertIn("组播获取", html)
 
+    def test_epg_zero_refresh_keeps_cache(self):
+        self.gateway._epg = {"at": 12345, "xml": "<tv>old</tv>",
+                             "programmes": 7}
+        self.gateway.operator.channels = m.normalize_channels([
+            {"channelName": "CCTV-1高清", "channelID": "id1",
+             "channelURL": "igmp://239.3.1.129:8008",
+             "userChannelID": "1", "timeShift": "1"}])
+        self.gateway.operator.fetch_schedule = lambda cid, day: []
+        self.gateway._refresh_epg()
+        self.assertEqual(self.gateway._epg["programmes"], 7)
+        self.assertEqual(self.gateway._epg["at"], 12345)
+        self.assertIn("old", self.gateway._epg["xml"])
+
     def test_token_urls(self):
         self.gateway.operator.channels = m.normalize_channels([
             {"channelName": "CCTV-1高清", "channelID": "id1",

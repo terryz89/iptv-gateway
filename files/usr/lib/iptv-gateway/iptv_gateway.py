@@ -48,7 +48,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -1148,6 +1148,15 @@ class Gateway:
                     out.extend(rows)
                     programmes += len(rows)
             out.append("</tv>")
+            if not programmes:
+                # All schedule fetches failed (e.g. EPG requested right
+                # after reboot, before login/upstream is ready). Keep
+                # the previous cache and leave _epg["at"] untouched so
+                # the next request retries instead of serving an empty
+                # EPG for the next 6 hours.
+                log("epg refresh got 0 programmes; keeping previous "
+                    "cache (%d programmes)" % self._epg["programmes"])
+                return
             xml = "\n".join(out)
             self._epg = {"at": time.time(), "xml": xml,
                          "programmes": programmes}

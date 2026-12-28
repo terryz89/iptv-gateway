@@ -13,7 +13,7 @@ OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道
 Windows PowerShell 示例（软路由以 192.168.8.1 为例）：
 
 ```powershell
-scp "$env:USERPROFILE\Downloads\iptv-gateway-1.2.1.tar.gz" root@192.168.8.1:/tmp/
+scp "$env:USERPROFILE\Downloads\iptv-gateway-1.2.2.tar.gz" root@192.168.8.1:/tmp/
 ssh root@192.168.8.1
 ```
 
@@ -22,8 +22,8 @@ WinSCP 同理：主机 192.168.8.1、端口 22、用户 root、协议选 SCP，
 
 ```sh
 cd /tmp
-tar -xzf iptv-gateway-1.2.1.tar.gz
-cd iptv-gateway-1.2.1
+tar -xzf iptv-gateway-1.2.2.tar.gz
+cd iptv-gateway-1.2.2
 ./install.sh          # 自动装依赖、生成配置和外网令牌、启用服务
 iptv-gateway setup         # 填业务账号/密码、STBID、MAC（或用 Web 管理页）
 ```
@@ -32,10 +32,10 @@ iptv-gateway setup         # 填业务账号/密码、STBID、MAC（或用 Web �
 
 ```sh
 # 新版 OpenWrt（apk 系统）
-apk add --allow-untrusted ./iptv-gateway-1.2.1-r1.apk
+apk add --allow-untrusted ./iptv-gateway-1.2.2-r1.apk
 
 # 老版 OpenWrt（opkg 系统）
-opkg install ./iptv-gateway_1.2.1_all.ipk
+opkg install ./iptv-gateway_1.2.2_all.ipk
 ```
 
 安装包会保留已有 `/etc/iptv-gateway/iptv-gateway.conf`，不会覆盖账号和令牌。
@@ -80,6 +80,8 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd）。
 
 ## 更新日志
 
+- v1.2.2（2026-12-28）：修复重启后 EPG 在登录完成前刷新失败、把缓存
+  覆盖成空的问题；抓取为 0 时保留旧缓存并在下次请求重试。
 - v1.2.1（2026-12-28）：界面标题只保留 IPTV Gateway，去掉写死的
   运营商后缀。
 - v1.2.0（2026-12-28）：软件改名为 IPTV Gateway，包名/服务名/配置路径
