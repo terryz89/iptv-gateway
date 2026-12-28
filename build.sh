@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build release artifacts into ../dist (or $1):
-#   iptv-gateway-1.2.0.tar.gz        source + installer (recommended)
-#   iptv-gateway-1.2.0-r1.apk        apk package (new OpenWrt / Alpine apk)
-#   iptv-gateway_1.2.0_all.ipk       opkg package (older OpenWrt)
+#   iptv-gateway-1.2.1.tar.gz        source + installer (recommended)
+#   iptv-gateway-1.2.1-r1.apk        apk package (new OpenWrt / Alpine apk)
+#   iptv-gateway_1.2.1_all.ipk       opkg package (older OpenWrt)
 #   SHA256SUMS
 #
 # The apk is built with `apk mkpkg`. Set APK_BIN to an apk-tools
@@ -10,7 +10,7 @@
 #   APK_BIN=/path/to/apk.static ./build.sh
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.2.0
+VERSION=1.2.1
 RELEASE=1
 OUT="${1:-../dist}"
 mkdir -p "$OUT"
@@ -54,6 +54,7 @@ if [ ! -f /etc/iptv-gateway/iptv-gateway.conf ]; then
 	umask 077
 	cp /etc/iptv-gateway/iptv-gateway.conf.example /etc/iptv-gateway/iptv-gateway.conf
 fi
+sed -i "s|^DATA_DIR=/var/lib/bj-iptv|DATA_DIR=/var/lib/iptv-gateway|" /etc/iptv-gateway/iptv-gateway.conf 2>/dev/null || true
 chmod 600 /etc/iptv-gateway/iptv-gateway.conf 2>/dev/null || true
 rm -f /tmp/luci-indexcache* 2>/dev/null || true
 if [ -e /etc/init.d/bj-iptv ]; then

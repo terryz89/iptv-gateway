@@ -48,7 +48,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -1570,7 +1570,7 @@ def make_handler(gateway):
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IPTV Gateway · 北京联通 IPTV 网关</title>
+<title>IPTV Gateway</title>
 <style>
 body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
 margin:0;background:#f4f6f8;color:#1c2733}
@@ -1602,7 +1602,7 @@ pre{background:#0f1b29;color:#cfe3f5;padding:12px;border-radius:8px;
 overflow:auto;font-size:12px;max-height:260px}
 a{color:#1450a0}
 </style></head><body>
-<header><h1>IPTV Gateway · 北京联通 IPTV 网关</h1>
+<header><h1>IPTV Gateway</h1>
 <p>直播组播获取 + 回看签名 + 节目单，一个服务搞定（管理页仅局域网可开）</p></header>
 <main>
 <div class="card"><h2>状态</h2><div class="grid" id="stats"></div>

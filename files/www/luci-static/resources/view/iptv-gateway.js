@@ -147,7 +147,7 @@ return view.extend({
 		}
 
 		var page = E('div', {}, [
-			E('h2', {}, [ 'IPTV Gateway（北京联通 IPTV）' ]),
+			E('h2', {}, [ 'IPTV Gateway' ]),
 			E('p', {}, [
 				E('a', {
 					'class': 'btn cbi-button cbi-button-action',

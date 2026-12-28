@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=iptv-gateway
-PKG_VERSION:=1.2.0
+PKG_VERSION:=1.2.1
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=iptv-gateway
@@ -63,7 +63,8 @@ define Package/iptv-gateway/postinst
 		umask 077
 		cp /etc/iptv-gateway/iptv-gateway.conf.example /etc/iptv-gateway/iptv-gateway.conf
 	fi
-	chmod 600 /etc/iptv-gateway/iptv-gateway.conf 2>/dev/null || true
+	sed -i "s|^DATA_DIR=/var/lib/bj-iptv|DATA_DIR=/var/lib/iptv-gateway|" /etc/iptv-gateway/iptv-gateway.conf 2>/dev/null || true
+chmod 600 /etc/iptv-gateway/iptv-gateway.conf 2>/dev/null || true
 	rm -f /tmp/luci-indexcache* 2>/dev/null || true
 	if [ -e /etc/init.d/bj-iptv ]; then
 		/etc/init.d/bj-iptv stop 2>/dev/null || true
