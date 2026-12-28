@@ -30,16 +30,6 @@ cd bj-iptv-1.1.4
 bj-iptv setup         # 填业务账号/密码、STBID、MAC（或用 Web 管理页）
 ```
 
-也可以直接装安装包（先把包传到软路由 `/tmp/`）：
-
-```sh
-# 新版 OpenWrt（apk 系统）
-apk add --allow-untrusted ./bj-iptv-1.1.4-r1.apk
-
-# 老版 OpenWrt（opkg 系统）
-opkg install ./bj-iptv_1.1.4_all.ipk
-```
-
 安装包会保留已有 `/etc/bj-iptv/bj-iptv.conf`，不会覆盖账号和令牌。
 
 管理页：`http://192.168.8.1:7090/`（仅局域网）
