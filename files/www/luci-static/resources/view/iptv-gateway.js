@@ -34,7 +34,9 @@ var FIELDS = [
 	[ 'UPSTREAM_IFACE', '光猫侧接口 UPSTREAM_IFACE' ],
 	[ 'STB_IP', '机顶盒侧 IP STB_IP（光猫侧地址）' ],
 	[ 'PORT', '服务端口 PORT' ],
-	[ 'TOKEN', '外网访问令牌 TOKEN' ]
+	[ 'TOKEN', '外网访问令牌 TOKEN' ],
+	[ 'ADMIN_USER', '管理账号 ADMIN_USER（外网登录管理页）' ],
+	[ 'ADMIN_PASS', '管理密码 ADMIN_PASS（外网登录管理页，留空不修改）' ]
 ];
 
 return view.extend({
@@ -47,7 +49,7 @@ return view.extend({
 
 		var formRows = FIELDS.map(function(f) {
 			var input = E('input', {
-				'type': f[0] === 'PASS' ? 'password' : 'text',
+				'type': (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') ? 'password' : 'text',
 				'class': 'cbi-input-text',
 				'style': 'width:100%'
 			});
@@ -119,9 +121,10 @@ return view.extend({
 					'/playlist.m3u'
 				]));
 				FIELDS.forEach(function(f) {
-					if (f[0] === 'PASS') {
+					if (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') {
 						inputs[f[0]].value = '';
-						inputs[f[0]].placeholder = c.pass_set ? '已设置，留空不修改' : '未设置';
+						var isSet = f[0] === 'PASS' ? c.pass_set : c.admin_pass_set;
+					inputs[f[0]].placeholder = isSet ? '已设置，留空不修改' : '未设置';
 					} else {
 						inputs[f[0]].value = c[f[0]] || '';
 					}

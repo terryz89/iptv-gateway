@@ -25,6 +25,7 @@ import csv
 import datetime
 import fcntl
 import getpass
+import hashlib
 import hmac
 import http.client
 import http.cookiejar
@@ -48,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -66,6 +67,9 @@ DEFAULTS = {
     "PORT": "7090",
     # access control
     "TOKEN": "",                    # external access token (generate one!)
+    "ADMIN_USER": "admin",          # web admin username for external login
+    "ADMIN_PASS": "",               # web admin password for external
+                                    # login; empty = external admin off
     "LAN_EXEMPT": "1",              # private-IP clients need no token
     # playback modes: builtin | rtp2httpd
     "LIVE_MODE": "builtin",
@@ -264,6 +268,99 @@ class _BoundHTTPHandler(urllib.request.HTTPHandler):
         cls = type("Conn", (_BoundHTTPConnection,), {"iface": self.iface})
         return self.do_open(cls, req)
 
+
+ADMIN_COOKIE = "iptv_admin"
+ADMIN_SESSION_DAYS = 7
+
+
+def admin_cookie_value(username, password, expiry=None):
+    """Signed session cookie: <expiry>.<hmac(username:password, expiry)>."""
+    if expiry is None:
+        expiry = int(time.time()) + ADMIN_SESSION_DAYS * 86400
+    sig = hmac.new(("%s:%s" % (username, password)).encode(),
+                   str(expiry).encode(), hashlib.sha256).hexdigest()
+    return "%d.%s" % (expiry, sig)
+
+
+def admin_cookie_ok(username, password, value):
+    if not password or not value or "." not in value:
+        return False
+    expiry_s, _, _sig = value.partition(".")
+    try:
+        expiry = int(expiry_s)
+    except ValueError:
+        return False
+    if expiry < time.time():
+        return False
+    return hmac.compare_digest(
+        value, admin_cookie_value(username, password, expiry))
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Gateway 登录</title>
+<style>body{font-family:system-ui,sans-serif;background:#f2f4f7;display:flex;
+align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;border:1px solid #dfe3e8;border-radius:12px;
+padding:28px;width:min(340px,90vw)}h1{font-size:20px;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccd2d9;
+border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;border:0;
+border-radius:8px;background:#7ac142;color:#fff;font-size:15px;cursor:pointer}
+#msg{color:#c0392b;min-height:20px;font-size:14px}</style></head>
+<body><div class="card"><h1>IPTV Gateway</h1>
+<form id="f"><input type="text" id="user" placeholder="账号"
+autocomplete="username" autofocus>
+<input type="password" id="pw" placeholder="密码"
+autocomplete="current-password" autofocus>
+<button type="submit">登录</button><p id="msg"></p></form></div>
+<script>
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+const r=await fetch('/api/admin_login',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({username:document.getElementById('user').value,
+password:document.getElementById('pw').value})});
+if(r.ok){location.reload()}else{
+document.getElementById('msg').textContent='账号或密码错误，或未设置管理密码。'}};
+</script></body></html>"""
+
+
+SETUP_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Gateway 首次设置</title>
+<style>body{font-family:system-ui,sans-serif;background:#f2f4f7;display:flex;
+align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;border:1px solid #dfe3e8;border-radius:12px;
+padding:28px;width:min(340px,90vw)}h1{font-size:20px;margin:0 0 8px}
+p{color:#5a6b7c;font-size:14px}input{width:100%;box-sizing:border-box;
+padding:10px;border:1px solid #ccd2d9;border-radius:8px;margin-bottom:12px}
+button{width:100%;padding:10px;border:0;border-radius:8px;background:#7ac142;
+color:#fff;font-size:15px;cursor:pointer}#msg{color:#c0392b;min-height:20px;
+font-size:14px}</style></head>
+<body><div class="card"><h1>IPTV Gateway</h1>
+<p>首次使用，请设置管理账号和密码。设置后可从外网登录管理页。</p>
+<form id="f"><input type="text" id="user" placeholder="账号" value="admin"
+autocomplete="username" autofocus>
+<input type="password" id="pw" placeholder="密码（至少 6 位）"
+autocomplete="new-password">
+<input type="password" id="pw2" placeholder="再次输入密码"
+autocomplete="new-password">
+<button type="submit">设置并进入</button><p id="msg"></p></form></div>
+<script>
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+const pw=document.getElementById('pw').value;
+const msg=document.getElementById('msg');
+if(pw.length<6){msg.textContent='密码至少 6 位。';return}
+if(pw!==document.getElementById('pw2').value){
+msg.textContent='两次输入的密码不一致。';return}
+const r=await fetch('/api/admin_setup',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({username:document.getElementById('user').value,
+password:pw})});
+if(r.ok){location.reload()}else{
+msg.textContent='设置失败：'+await r.text()}};
+</script></body></html>"""
 
 class OperatorClient:
     """Simulated STB session. Thread-safe; relogins on demand."""
@@ -1303,6 +1400,18 @@ def make_handler(gateway):
         def _is_lan(self):
             return is_private_ip(self.client_address[0])
 
+        def _admin_authorized(self):
+            if self._is_lan():
+                return True
+            cookie = self.headers.get("Cookie") or ""
+            for part in cookie.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == ADMIN_COOKIE:
+                    return admin_cookie_ok(cfg.get("ADMIN_USER") or "admin",
+                                           cfg.get("ADMIN_PASS") or "",
+                                           value)
+            return False
+
         def _stream_authorized(self, query, path_token_ok=False):
             if self._is_lan() and cfg.get("LAN_EXEMPT") == "1":
                 return True
@@ -1334,8 +1443,20 @@ def make_handler(gateway):
                     if path_token_present:
                         return self._send(
                             403, "token path is for streams only")
-                    if not self._is_lan():
-                        return self._send(403, "admin is LAN only")
+                    if not cfg.get("ADMIN_PASS"):
+                        # First use: must set admin account/password.
+                        # Only from LAN, so a stranger outside cannot
+                        # claim the admin account first.
+                        if self._is_lan():
+                            return self._send(
+                                200, SETUP_HTML,
+                                "text/html; charset=utf-8")
+                        return self._send(
+                            403, "admin account not set up yet; "
+                                 "open this page from LAN first")
+                    if not self._admin_authorized():
+                        return self._send(200, LOGIN_HTML,
+                                          "text/html; charset=utf-8")
                     return self._send(200, ADMIN_HTML,
                                       "text/html; charset=utf-8")
                 if path == "/health":
@@ -1351,8 +1472,8 @@ def make_handler(gateway):
                     if path_token_present:
                         return self._send(
                             403, "token path is for streams only")
-                    if not self._is_lan():
-                        return self._send(403, "admin is LAN only")
+                    if not self._admin_authorized():
+                        return self._send(401, "login required")
                     return self._api_get(path, q)
                 if path in ("/playlist.m3u", "/multicast.m3u",
                             "/multicast.json", "/multicast.csv",
@@ -1396,6 +1517,8 @@ def make_handler(gateway):
                 out = {k: cfg.get(k, "") for k in DEFAULTS}
                 out["PASS"] = ""            # never echo the password
                 out["pass_set"] = bool(cfg.get("PASS"))
+                out["ADMIN_PASS"] = ""
+                out["admin_pass_set"] = bool(cfg.get("ADMIN_PASS"))
                 return self._json(200, out)
             return self._send(404, "not found")
 
@@ -1509,14 +1632,18 @@ def make_handler(gateway):
         # -- POST -------------------------------------------------------------
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
-            if not self._is_lan():
-                return self._send(403, "admin is LAN only")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
             except (ValueError, TypeError):
                 return self._send(400, "bad json")
             try:
+                if u.path == "/api/admin_login":
+                    return self._api_admin_login(body)
+                if u.path == "/api/admin_setup":
+                    return self._api_admin_setup(body)
+                if not self._admin_authorized():
+                    return self._send(401, "login required")
                 if u.path == "/api/config":
                     return self._api_save_config(body)
                 if u.path == "/api/login":
@@ -1546,11 +1673,52 @@ def make_handler(gateway):
                 log("api error %s: %s" % (u.path, ex))
                 return self._json(502, {"error": str(ex)})
 
+        def _api_admin_setup(self, body):
+            if not self._is_lan():
+                return self._send(403, "setup from LAN only")
+            if cfg.get("ADMIN_PASS"):
+                return self._send(409, "admin account already set up")
+            username = str(body.get("username") or "").strip()
+            password = str(body.get("password") or "")
+            if not username:
+                return self._send(400, "username required")
+            if len(password) < 6:
+                return self._send(400, "password too short (min 6)")
+            cfg["ADMIN_USER"] = username
+            cfg["ADMIN_PASS"] = password
+            save_config(cfg)
+            log("admin account set up from %s" % self.client_address[0])
+            return self._json(200, {"ok": True})
+
+        def _api_admin_login(self, body):
+            username = cfg.get("ADMIN_USER") or "admin"
+            password = cfg.get("ADMIN_PASS") or ""
+            given_user = str(body.get("username") or "")
+            given = str(body.get("password") or "")
+            if not password \
+                    or not hmac.compare_digest(given_user, username) \
+                    or not hmac.compare_digest(given, password):
+                log("admin login failed from %s" % self.client_address[0])
+                time.sleep(1)          # slow down password guessing
+                return self._json(401, {"error": "bad password"})
+            value = admin_cookie_value(username, password)
+            body_out = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header(
+                "Set-Cookie",
+                "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
+                % (ADMIN_COOKIE, value, ADMIN_SESSION_DAYS * 86400))
+            self.send_header("Content-Length", str(len(body_out)))
+            self.end_headers()
+            self.wfile.write(body_out)
+            log("admin login ok from %s" % self.client_address[0])
+
         def _api_save_config(self, body):
             for key in DEFAULTS:
                 if key in body and body[key] is not None:
                     value = str(body[key]).strip()
-                    if key == "PASS" and value == "":
+                    if key in ("PASS", "ADMIN_PASS") and value == "":
                         continue          # empty = keep existing
                     if key == "ENABLED":
                         value = "1" if value.lower() in (
@@ -1649,6 +1817,10 @@ placeholder="AA:BB:CC:DD:EE:FF"></div>
 </div><div class="row">
 <div><label>服务端口 PORT</label><input name="PORT" inputmode="numeric"></div>
 <div><label>外网访问令牌 TOKEN</label><input name="TOKEN" autocomplete="off"></div>
+<div><label>管理账号 ADMIN_USER（外网登录管理页）</label>
+<input name="ADMIN_USER" autocomplete="username"></div>
+<div><label>管理密码 ADMIN_PASS（外网登录管理页，留空不修改）</label>
+<input name="ADMIN_PASS" type="password" autocomplete="new-password"></div>
 </div><div class="row">
 <div><label>直播模式（builtin=内置组播转单播 / rtp2httpd=借道，带 FCC 快换台）</label>
 <select name="LIVE_MODE"><option value="builtin">builtin 内置</option>
@@ -1729,6 +1901,7 @@ async function loadStatus(){
 async function loadCfg(){const c=await jget('/api/config');
  const f=$('cfgform');for(const k in c){if(f.elements[k])f.elements[k].value=c[k]||''}
  if(c.pass_set)f.elements.PASS.placeholder='已设置，留空不修改';
+ if(c.admin_pass_set)f.elements.ADMIN_PASS.placeholder='已设置，留空不修改';
  f.elements.ENABLED.checked=c.ENABLED!=='0';
  const base=location.protocol+'//'+location.hostname+':'+(c.PORT||7090);
  $('exturl').textContent=c.TOKEN?base+'/t/'+encodeURIComponent(c.TOKEN)+'/playlist.m3u':'未设置令牌';}

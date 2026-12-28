@@ -345,7 +345,7 @@ class MockOperator:
                     MAC="AA:BB:CC:DD:EE:FF", AUTH_SRV=base, EPG_SRV=base,
                     UIOS_SRV=base, UPSTREAM_IFACE="", DATA_DIR=data_dir,
                     TOKEN="testtoken", EPG_DAYS_BEFORE="1",
-                    EPG_DAYS_AFTER="0")
+                    EPG_DAYS_AFTER="0", ADMIN_PASS="testpass")
 
 
 class TestGatewayIntegration(unittest.TestCase):
@@ -418,6 +418,48 @@ class TestGatewayIntegration(unittest.TestCase):
         self.assertEqual(self.gateway._epg["programmes"], 7)
         self.assertEqual(self.gateway._epg["at"], 12345)
         self.assertIn("old", self.gateway._epg["xml"])
+
+    def test_admin_cookie_and_login(self):
+        v = m.admin_cookie_value("admin", "secret")
+        self.assertTrue(m.admin_cookie_ok("admin", "secret", v))
+        self.assertFalse(m.admin_cookie_ok("admin", "wrong", v))
+        self.assertFalse(m.admin_cookie_ok("admin", "", v))
+        self.assertFalse(m.admin_cookie_ok("admin", "secret", "garbage"))
+        expired = m.admin_cookie_value("admin", "secret", expiry=1000)
+        self.assertFalse(m.admin_cookie_ok("admin", "secret", expired))
+        self.cfg["ADMIN_PASS"] = "secret"
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/admin_login" % self.port,
+            data=json.dumps({"username": "admin", "password": "secret"}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn("iptv_admin=", r.headers.get("Set-Cookie", ""))
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/admin_login" % self.port,
+            data=json.dumps({"username": "admin", "password": "nope"}).encode(),
+            headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 401)
+
+    def test_admin_first_setup(self):
+        self.cfg["ADMIN_PASS"] = ""
+        _s, html = self.get("/")
+        self.assertIn("首次使用", html)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/admin_setup" % self.port,
+            data=json.dumps({"username": "dylan",
+                             "password": "secret1"}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(self.cfg["ADMIN_USER"], "dylan")
+        self.assertEqual(self.cfg["ADMIN_PASS"], "secret1")
+        # second setup is refused
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 409)
 
     def test_token_urls(self):
         self.gateway.operator.channels = m.normalize_channels([
