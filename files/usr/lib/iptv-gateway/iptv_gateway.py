@@ -1780,7 +1780,7 @@ overflow:auto;font-size:12px;max-height:260px}
 a{color:#1450a0}
 </style></head><body>
 <header><h1>IPTV Gateway</h1>
-<p>直播组播获取 + 回看签名 + 节目单，一个服务搞定（局域网免登录 · 外网账号密码登录）</p></header>
+<p>直播组播获取 + 回看签名 + 节目单，一个服务搞定</p></header>
 <main>
 <div class="card"><h2>状态</h2><div class="grid" id="stats"></div>
 <p class="muted" id="statusline"></p>
