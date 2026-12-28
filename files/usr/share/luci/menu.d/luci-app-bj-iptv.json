@@ -1,0 +1,13 @@
+{
+	"admin/services/bj-iptv": {
+		"title": "北京联通 IPTV",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "bj-iptv"
+		},
+		"depends": {
+			"acl": [ "luci-app-bj-iptv" ]
+		}
+	}
+}

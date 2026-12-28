@@ -1,0 +1,45 @@
+# bj-iptv 配置示例。正式配置在 /etc/bj-iptv/bj-iptv.conf（chmod 600，
+# 含业务密码，不要发到聊天、不要提交到公开仓库）。
+# 推荐用 `bj-iptv setup` 或 Web 管理页填写，不要手抄密码到别处。
+
+# 启用开关：1=启用，0=停用（停用时管理页保留，不登录运营商、不提供直播/回看）
+ENABLED=1
+
+# 业务账号/密码、机顶盒 STBID/MAC（机顶盒设置里可查）
+USERID=
+PASS=
+STBID=
+MAC=
+# 光猫侧地址（认证明文里用的 IP，一般是软路由 eth0 的光猫侧地址）
+STB_IP=192.168.1.5
+
+# 光猫/IPTV 侧接口；组播接口留空表示与上游相同
+UPSTREAM_IFACE=eth0
+MULTICAST_IFACE=
+LISTEN=0.0.0.0
+PORT=7090
+
+# 外网访问令牌（setup/Web 页可生成）；局域网免令牌
+TOKEN=
+LAN_EXEMPT=1
+
+# 直播/回看模式：builtin=内置组播转单播/RTSP 中继；
+# rtp2httpd=借道已有 rtp2httpd（直播带 FCC 快换台）
+LIVE_MODE=builtin
+CATCHUP_MODE=builtin
+RTP2HTTPD_PORT=5140
+# 内置回看中继失败时自动 302 到 rtp2httpd
+FALLBACK_RTP2HTTPD=1
+
+# 运营商接口（北京联通默认，一般不用改）
+AUTH_SRV=http://210.13.0.147:8080
+EPG_SRV=http://210.13.21.3
+UIOS_SRV=http://61.135.97.36:33200
+
+# 节目单范围（天）与公共 EPG 补充源
+EPG_DAYS_BEFORE=7
+EPG_DAYS_AFTER=1
+PP_EPG_URL=https://epg.163189.xyz/pp.xml
+
+DATA_DIR=/var/lib/bj-iptv
+IMPORT_M3U=/etc/bj-iptv/multicast.m3u
