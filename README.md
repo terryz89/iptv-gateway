@@ -4,6 +4,7 @@
 OpenWrt 软路由上的服务：模拟机顶盒登录、自动获取全部频道与组播地址、
 内置组播转单播与 RTSP 回看中继、生成带 catchup 的播放列表给 APTV，
 带局域网 Web 管理页。不需要 ADB、不需要拆机。
+（注：文章中出现的内网IP要与实际跑本服务的服务器IP一致）
 
 ![LuCI 状态页](docs/images/luci-status.png)
 
