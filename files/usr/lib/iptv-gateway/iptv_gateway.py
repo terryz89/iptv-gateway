@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -1223,45 +1223,37 @@ class Gateway:
         return "\n".join(lines) + "\n"
 
     def pick_live(self, channel_id):
-        """Candidates for a merged channel, highest resolution first,
-        filtered to lines that probe OK (parallel probe, cached)."""
+        """Pick a merged channel's line: highest resolution first,
+        probe it, and only fall to the next-lower resolution when
+        that line carries no traffic. Probe results cached 10 min."""
         for primary, cands in merge_channels(self.channels()):
             if primary["id"] != channel_id and \
                     all(c["id"] != channel_id for c in cands):
                 continue
             if len(cands) == 1:
                 return cands[0]
-            now = time.time()
-            results = {}
-
-            def probe(c):
-                cached = self._live_probe_cache.get(c["multicast"])
-                if cached and now - cached[0] < 600:
-                    results[c["multicast"]] = cached[1]
-                    return
-                mcast = parse_multicast(c["multicast"])
-                ok = False
-                if mcast:
-                    try:
-                        ok = probe_multicast(
-                            mcast[0], mcast[1], self.hub.iface,
-                            seconds=1.5)["ok"]
-                    except Exception:
-                        ok = False
-                self._live_probe_cache[c["multicast"]] = (now, ok)
-                results[c["multicast"]] = ok
-
-            threads = [threading.Thread(target=probe, args=(c,))
-                       for c in cands]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=4)
             for c in cands:
-                if results.get(c["multicast"]):
+                cached = self._live_probe_cache.get(c["multicast"])
+                if cached and time.time() - cached[0] < 600:
+                    ok = cached[1]
+                else:
+                    mcast = parse_multicast(c["multicast"])
+                    ok = False
+                    if mcast:
+                        try:
+                            ok = probe_multicast(
+                                mcast[0], mcast[1], self.hub.iface,
+                                seconds=1.5)["ok"]
+                        except Exception:
+                            ok = False
+                    self._live_probe_cache[c["multicast"]] = \
+                        (time.time(), ok)
+                if ok:
                     log("live pick %s -> %s (of %d lines)"
                         % (primary["name"], c["name"], len(cands)))
                     return c
+                log("live pick %s: %s no traffic, trying lower"
+                    % (primary["name"], c["name"]))
             log("live pick %s: all %d lines probe-failed, using highest"
                 % (primary["name"], len(cands)))
             return cands[0]
