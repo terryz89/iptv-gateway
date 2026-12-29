@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -874,7 +874,7 @@ class MulticastHub:
         return [g.stats() for g in groups if g.thread.is_alive()]
 
 
-def probe_multicast(addr, port, iface, seconds=3.0):
+def probe_multicast(addr, port, iface, seconds=3.0, early_ok=0):
     """Join a group briefly and measure what actually arrives."""
     seconds = max(0.5, min(float(seconds), 10.0))
     sock = _join_multicast(addr, port, iface)
@@ -896,6 +896,8 @@ def probe_multicast(addr, port, iface, seconds=3.0):
             if payload:
                 ts_packets += 1
                 ts_bytes += len(payload)
+                if early_ok and ts_packets >= early_ok:
+                    break
     finally:
         sock.close()
     span = max(0.1, (time.time() - first_at)) if first_at else seconds
@@ -1239,7 +1241,7 @@ class Gateway:
     def pick_live(self, channel_id):
         """Pick a merged channel's line: highest resolution first,
         probe it, and only fall to the next-lower resolution when
-        that line carries no traffic. Probe results cached 10 min."""
+        that line carries no traffic. Probe results cached 30 min."""
         for primary, cands in merge_channels(self.channels()):
             if primary["id"] != channel_id and \
                     all(c["id"] != channel_id for c in cands):
@@ -1248,7 +1250,7 @@ class Gateway:
                 return cands[0]
             for c in cands:
                 cached = self._live_probe_cache.get(c["multicast"])
-                if cached and time.time() - cached[0] < 600:
+                if cached and time.time() - cached[0] < 1800:
                     ok = cached[1]
                 else:
                     mcast = parse_multicast(c["multicast"])
@@ -1257,7 +1259,7 @@ class Gateway:
                         try:
                             ok = probe_multicast(
                                 mcast[0], mcast[1], self.hub.iface,
-                                seconds=1.5)["ok"]
+                                seconds=1.5, early_ok=20)["ok"]
                         except Exception:
                             ok = False
                     self._live_probe_cache[c["multicast"]] = \
