@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.5"
+VERSION = "1.3.0"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -76,6 +76,8 @@ DEFAULTS = {
     "CATCHUP_MODE": "builtin",
     "RTP2HTTPD_PORT": "5140",
     "FALLBACK_RTP2HTTPD": "1",
+    "MERGE_CHANNELS": "1",          # merge HD/SD duplicates in playlist,
+                                    # prefer highest resolution, fall back
     # operator endpoints (Beijing Unicom defaults)
     "AUTH_SRV": "http://210.13.0.147:8080",
     "EPG_SRV": "http://210.13.21.3",
@@ -614,6 +616,61 @@ def epg_name(name):
     return n
 
 
+_RES_SUFFIXES = (
+    ("4K超高清HDR", 60), ("4K超高清SDR", 55), ("4K HDR", 55),
+    ("4K超高清", 50), ("4K SDR", 50), ("超高清HDR", 45),
+    ("超高清SDR", 42), ("超高清", 40), ("4K", 50),
+    ("高清", 30), ("标清", 10),
+)
+
+
+def channel_base_name(name):
+    n = (name or "").strip()
+    for suf, _rank in _RES_SUFFIXES:
+        if n.endswith(suf):
+            n = n[:-len(suf)]
+            break
+    return n.strip(" -")
+
+
+def resolution_rank(name):
+    n = (name or "").strip()
+    for suf, rank in _RES_SUFFIXES:
+        if n.endswith(suf):
+            return rank
+    return 20
+
+
+def merge_channels(channels):
+    """Group HD/SD/4K duplicates of the same channel.
+
+    Returns [(primary, [candidates...]), ...] ordered by channel
+    number; candidates are sorted by resolution, highest first.
+    The primary (display/catchup identity) is the highest-resolution
+    candidate that supports timeshift, else the highest overall.
+    """
+    groups = {}
+    order = []
+    for c in channels:
+        if not c.get("multicast"):
+            continue
+        key = channel_base_name(c["name"])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(c)
+    merged = []
+    for key in order:
+        cands = sorted(groups[key],
+                       key=lambda c: (-resolution_rank(c["name"]),
+                                      c["number"]))
+        primary = next((c for c in cands if c["timeshift"] and c["id"]),
+                       cands[0])
+        merged.append((primary, cands))
+    merged.sort(key=lambda item: min(c["number"] for c in item[1]))
+    return merged
+
+
 def import_m3u_channels(path):
     """Fallback channel list from a local m3u (multicast-only mode).
 
@@ -1054,6 +1111,7 @@ class Gateway:
         self._epg_lock = threading.Lock()
         self._probe_job = {"running": False, "done": 0, "total": 0,
                            "results": {}}
+        self._live_probe_cache = {}   # multicast -> (at, ok)
         self._load_channel_cache()
         self._load_epg_cache()
 
@@ -1135,24 +1193,79 @@ class Gateway:
         prefix = token_path_prefix(token)
         epg_url = "http://%s:%d%s/epg.xml" % (host, port, prefix)
         lines = ['#EXTM3U x-tvg-url="%s"' % epg_url]
-        for c in self.channels():
-            if not c["multicast"]:
-                continue
+        if cfg.get("MERGE_CHANNELS") == "1":
+            entries = merge_channels(self.channels())
+        else:
+            entries = [(c, [c]) for c in self.channels() if c["multicast"]]
+        for primary, cands in entries:
             catch = ""
-            if c["timeshift"] and c["id"]:
+            if primary["timeshift"] and primary["id"]:
                 catch = (' catchup="default" catchup-source="http://%s:%d%s/tv'
                          '?ch=%s&b={utc:YmdHMS}&e={utcend:YmdHMS}"'
-                         % (host, port, prefix, c["id"]))
+                         % (host, port, prefix, primary["id"]))
+            display = cands[0]["name"]
             lines.append(
                 '#EXTINF:-1 tvg-id="%s" tvg-name="%s" group-title="%s"%s,%s'
-                % (c["epg_name"], c["epg_name"], c["group"], catch, c["name"]))
-            if cfg.get("LIVE_MODE") == "rtp2httpd":
+                % (primary["epg_name"], primary["epg_name"],
+                   primary["group"], catch, display))
+            if len(cands) > 1:
+                # merged HD/SD: gateway probes and picks the highest
+                # resolution line that actually carries traffic
+                lines.append("http://%s:%d%s/live?ch=%s"
+                             % (host, port, prefix, primary["id"]))
+            elif cfg.get("LIVE_MODE") == "rtp2httpd":
                 lines.append("http://%s:%d/udp/%s" % (
-                    host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140), c["multicast"]))
+                    host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
+                    primary["multicast"]))
             else:
                 lines.append("http://%s:%d%s/udp/%s" % (
-                    host, port, prefix, c["multicast"]))
+                    host, port, prefix, primary["multicast"]))
         return "\n".join(lines) + "\n"
+
+    def pick_live(self, channel_id):
+        """Candidates for a merged channel, highest resolution first,
+        filtered to lines that probe OK (parallel probe, cached)."""
+        for primary, cands in merge_channels(self.channels()):
+            if primary["id"] != channel_id and \
+                    all(c["id"] != channel_id for c in cands):
+                continue
+            if len(cands) == 1:
+                return cands[0]
+            now = time.time()
+            results = {}
+
+            def probe(c):
+                cached = self._live_probe_cache.get(c["multicast"])
+                if cached and now - cached[0] < 600:
+                    results[c["multicast"]] = cached[1]
+                    return
+                mcast = parse_multicast(c["multicast"])
+                ok = False
+                if mcast:
+                    try:
+                        ok = probe_multicast(
+                            mcast[0], mcast[1], self.hub.iface,
+                            seconds=1.5)["ok"]
+                    except Exception:
+                        ok = False
+                self._live_probe_cache[c["multicast"]] = (now, ok)
+                results[c["multicast"]] = ok
+
+            threads = [threading.Thread(target=probe, args=(c,))
+                       for c in cands]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=4)
+            for c in cands:
+                if results.get(c["multicast"]):
+                    log("live pick %s -> %s (of %d lines)"
+                        % (primary["name"], c["name"], len(cands)))
+                    return c
+            log("live pick %s: all %d lines probe-failed, using highest"
+                % (primary["name"], len(cands)))
+            return cands[0]
+        return None
 
     def multicast_m3u(self, host, token=""):
         port = cfg_int(self.cfg, "PORT", 7090)
@@ -1477,7 +1590,7 @@ def make_handler(gateway):
                     return self._api_get(path, q)
                 if path in ("/playlist.m3u", "/multicast.m3u",
                             "/multicast.json", "/multicast.csv",
-                            "/epg.xml", "/tv") or \
+                            "/epg.xml", "/tv", "/live") or \
                         path.startswith(("/udp/", "/rtp/")):
                     if not gateway.enabled:
                         return self._send(503, "iptv-gateway is disabled")
@@ -1550,9 +1663,28 @@ def make_handler(gateway):
                 if not mcast:
                     return self._send(400, "bad multicast address")
                 return self._relay_multicast(*mcast)
+            if path == "/live":
+                return self._relay_live(host, q, token)
             if path == "/tv":
                 return self._relay_catchup(host, q)
             return self._send(404, "not found")
+
+        def _relay_live(self, host, q, token=""):
+            channel_id = q.get("ch", [""])[0]
+            picked = gateway.pick_live(channel_id)
+            if not picked:
+                return self._send(404, "unknown channel")
+            if cfg.get("LIVE_MODE") == "rtp2httpd":
+                url = "http://%s:%d/udp/%s" % (
+                    host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
+                    picked["multicast"])
+                self.send_response(302)
+                self.send_header("Location", url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            mcast = parse_multicast(picked["multicast"])
+            return self._relay_multicast(*mcast)
 
         def _relay_multicast(self, addr, port):
             group, client_q = gateway.hub.subscribe(addr, port)
@@ -1720,7 +1852,7 @@ def make_handler(gateway):
                     value = str(body[key]).strip()
                     if key in ("PASS", "ADMIN_PASS") and value == "":
                         continue          # empty = keep existing
-                    if key == "ENABLED":
+                    if key in ("ENABLED", "MERGE_CHANNELS"):
                         value = "1" if value.lower() in (
                             "1", "true", "yes", "on") else "0"
                     cfg[key] = value
@@ -1802,6 +1934,7 @@ a{color:#1450a0}
 
 <div class="card"><h2>配置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
 <p><label class="checklabel"><input type="checkbox" name="ENABLED" value="1">启用 IPTV Gateway</label></p>
+<p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（优先高分辨率，不通自动降级）</label></p>
 <div class="row">
 <div><label>业务账号 USERID（形如 01-xxxxxxxxxxx-01）</label>
 <input name="USERID" autocomplete="off"></div>
@@ -1903,6 +2036,7 @@ async function loadCfg(){const c=await jget('/api/config');
  if(c.pass_set)f.elements.PASS.placeholder='已设置，留空不修改';
  if(c.admin_pass_set)f.elements.ADMIN_PASS.placeholder='已设置，留空不修改';
  f.elements.ENABLED.checked=c.ENABLED!=='0';
+ f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';
  const base=location.protocol+'//'+location.hostname+':'+(c.PORT||7090);
  $('exturl').textContent=c.TOKEN?base+'/t/'+encodeURIComponent(c.TOKEN)+'/playlist.m3u':'未设置令牌';}
 function cfgBody(){const f=$('cfgform'),b={};

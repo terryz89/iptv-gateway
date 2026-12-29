@@ -76,9 +76,18 @@ return view.extend({
 			'class': 'cbi-input-checkbox'
 		});
 		inputs['ENABLED'] = enabledInput;
+		var mergeInput = E('input', {
+			'type': 'checkbox',
+			'class': 'cbi-input-checkbox'
+		});
+		inputs['MERGE_CHANNELS'] = mergeInput;
 		formRows.unshift(E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, [ '启用 IPTV Gateway' ]),
 			E('div', { 'class': 'cbi-value-field' }, [ enabledInput ])
+		]));
+		formRows.push(E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, [ '合并高清/标清同名频道' ]),
+			E('div', { 'class': 'cbi-value-field' }, [ mergeInput ])
 		]));
 		formRows.push(E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, [ '直播模式' ]),
@@ -132,6 +141,7 @@ return view.extend({
 				liveMode.value = c.LIVE_MODE || 'builtin';
 				catchupMode.value = c.CATCHUP_MODE || 'builtin';
 				enabledInput.checked = c.ENABLED !== '0';
+				mergeInput.checked = c.MERGE_CHANNELS !== '0';
 			}).catch(function(e) {
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
@@ -146,6 +156,7 @@ return view.extend({
 			var body = {};
 			Object.keys(inputs).forEach(function(k) { body[k] = inputs[k].value; });
 			body.ENABLED = enabledInput.checked ? '1' : '0';
+			body.MERGE_CHANNELS = mergeInput.checked ? '1' : '0';
 			return body;
 		}
 

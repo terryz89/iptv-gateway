@@ -23,6 +23,8 @@ PORT=7090
 # 管理账号/密码：设置密码后可从外网登录 Web 管理页；密码留空 = 外网不能登录
 ADMIN_USER=admin
 ADMIN_PASS=
+# 合并高清/标清同名频道：1=合并（优先高分辨率，不通自动降级）0=分开列
+MERGE_CHANNELS=1
 TOKEN=
 LAN_EXEMPT=1
 

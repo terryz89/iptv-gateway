@@ -461,6 +461,44 @@ class TestGatewayIntegration(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(cm.exception.code, 409)
 
+    def test_merge_channels(self):
+        chans = m.normalize_channels([
+            {"channelName": "BRTV影视", "channelID": "sd",
+             "channelURL": "igmp://239.3.1.1:8008",
+             "userChannelID": "10", "timeShift": "1"},
+            {"channelName": "BRTV影视高清", "channelID": "hd",
+             "channelURL": "igmp://239.3.1.2:8008",
+             "userChannelID": "11", "timeShift": "1"},
+            {"channelName": "湖南卫视4K超高清", "channelID": "4k",
+             "channelURL": "igmp://239.3.1.3:8008",
+             "userChannelID": "20", "timeShift": "0"},
+            {"channelName": "湖南卫视高清", "channelID": "hnhd",
+             "channelURL": "igmp://239.3.1.4:8008",
+             "userChannelID": "21", "timeShift": "1"},
+        ])
+        merged = m.merge_channels(chans)
+        self.assertEqual(len(merged), 2)
+        primary, cands = merged[0]
+        self.assertEqual([c["id"] for c in cands], ["hd", "sd"])
+        primary2, cands2 = merged[1]
+        self.assertEqual([c["id"] for c in cands2], ["4k", "hnhd"])
+        # catchup identity prefers a timeshift-capable candidate
+        self.assertEqual(primary2["id"], "hnhd")
+        self.gateway.operator.channels = chans
+        playlist = self.gateway.playlist("192.168.8.1")
+        self.assertEqual(playlist.count("#EXTINF"), 2)
+        self.assertIn("/live?ch=hd", playlist)
+        self.assertIn("BRTV影视高清", playlist)
+        # pick_live falls back when the HD line probes dead
+        self.gateway._live_probe_cache = {
+            "239.3.1.2:8008": (9999999999, False),
+            "239.3.1.1:8008": (9999999999, True)}
+        import time as _t
+        self.gateway._live_probe_cache = {
+            k: (_t.time(), v[1])
+            for k, v in self.gateway._live_probe_cache.items()}
+        self.assertEqual(self.gateway.pick_live("hd")["id"], "sd")
+
     def test_token_urls(self):
         self.gateway.operator.channels = m.normalize_channels([
             {"channelName": "CCTV-1高清", "channelID": "id1",
