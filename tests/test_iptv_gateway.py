@@ -477,16 +477,21 @@ class TestGatewayIntegration(unittest.TestCase):
              "userChannelID": "21", "timeShift": "1"},
         ])
         merged = m.merge_channels(chans)
-        self.assertEqual(len(merged), 2)
+        # 4K stays separate; only HD/SD merge
+        self.assertEqual(len(merged), 3)
         primary, cands = merged[0]
         self.assertEqual([c["id"] for c in cands], ["hd", "sd"])
-        primary2, cands2 = merged[1]
-        self.assertEqual([c["id"] for c in cands2], ["4k", "hnhd"])
-        # catchup identity prefers a timeshift-capable candidate
-        self.assertEqual(primary2["id"], "hnhd")
+        by_id = {p["id"]: c for p, c in merged}
+        self.assertEqual([c["id"] for c in by_id["4k"]], ["4k"])
+        self.assertEqual([c["id"] for c in by_id["hnhd"]], ["hnhd"])
+        # 4K EPG id keeps its marker, HD/SD share the base name
+        self.assertIn("4K", m.epg_name("湖南卫视4K超高清"))
+        self.assertEqual(m.epg_name("湖南卫视高清"), "湖南卫视")
+        self.assertEqual(m.epg_name("BRTV北京卫视超高清HDR"),
+                         "北京卫视超高清HDR")
         self.gateway.operator.channels = chans
         playlist = self.gateway.playlist("192.168.8.1")
-        self.assertEqual(playlist.count("#EXTINF"), 2)
+        self.assertEqual(playlist.count("#EXTINF"), 3)
         self.assertIn("/live?ch=hd", playlist)
         self.assertIn("BRTV影视高清", playlist)
         # pick_live falls back when the HD line probes dead

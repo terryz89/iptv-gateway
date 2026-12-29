@@ -86,7 +86,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-value-field' }, [ enabledInput ])
 		]));
 		formRows.push(E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '合并高清/标清同名频道' ]),
+			E('label', { 'class': 'cbi-value-title' }, [ '合并高清/标清同名频道（4K单独列）' ]),
 			E('div', { 'class': 'cbi-value-field' }, [ mergeInput ])
 		]));
 		formRows.push(E('div', { 'class': 'cbi-value' }, [

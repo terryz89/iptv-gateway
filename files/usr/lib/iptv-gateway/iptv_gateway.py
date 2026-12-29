@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -601,9 +601,13 @@ def group_of(name):
 def epg_name(name):
     """Name form that matches public/operator EPG channel ids."""
     n = (name or "").strip()
-    for suf in ("超高清SDR", "超高清HDR", "4K超高清", "超高清", "高清"):
-        if n.endswith(suf):
-            n = n[:-len(suf)]
+    # 4K/超高清 channels carry different content from the HD/SD channel
+    # of the same name, so their EPG id keeps the 4K marker and never
+    # merges with the HD/SD programme guide.
+    if "4K" not in n and "超高清" not in n:
+        for suf in ("高清", "标清"):
+            if n.endswith(suf):
+                n = n[:-len(suf)]
     if n.startswith("BRTV"):
         rest = n[4:]
         n = rest if rest.startswith("北京") else "北京" + rest
@@ -641,8 +645,17 @@ def resolution_rank(name):
     return 20
 
 
+def is_4k(name):
+    n = name or ""
+    return "4K" in n or "超高清" in n
+
+
 def merge_channels(channels):
-    """Group HD/SD/4K duplicates of the same channel.
+    """Group HD/SD duplicates of the same channel.
+
+    4K/超高清 channels are never merged: their content differs from
+    the HD/SD channel of the same name, so each stays its own entry
+    with its own EPG id.
 
     Returns [(primary, [candidates...]), ...] ordered by channel
     number; candidates are sorted by resolution, highest first.
@@ -654,7 +667,8 @@ def merge_channels(channels):
     for c in channels:
         if not c.get("multicast"):
             continue
-        key = channel_base_name(c["name"])
+        key = ("4k", c["id"] or c["name"]) if is_4k(c["name"]) \
+            else channel_base_name(c["name"])
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -1926,7 +1940,7 @@ a{color:#1450a0}
 
 <div class="card"><h2>配置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
 <p><label class="checklabel"><input type="checkbox" name="ENABLED" value="1">启用 IPTV Gateway</label></p>
-<p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（优先高分辨率，不通自动降级）</label></p>
+<p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（4K 单独列；优先高清，不通自动降级）</label></p>
 <div class="row">
 <div><label>业务账号 USERID（形如 01-xxxxxxxxxxx-01）</label>
 <input name="USERID" autocomplete="off"></div>
