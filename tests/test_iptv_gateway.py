@@ -492,7 +492,8 @@ class TestGatewayIntegration(unittest.TestCase):
         self.gateway.operator.channels = chans
         playlist = self.gateway.playlist("192.168.8.1")
         self.assertEqual(playlist.count("#EXTINF"), 3)
-        self.assertIn("/live?ch=hd", playlist)
+        self.assertIn("/udp/239.3.1.2:8008", playlist)
+        self.assertNotIn("/live?ch=", playlist)
         self.assertIn("BRTV影视高清", playlist)
         # pick_live falls back when the HD line probes dead
         self.gateway._live_probe_cache = {

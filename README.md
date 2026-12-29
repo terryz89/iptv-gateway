@@ -32,7 +32,7 @@ wget -qO- https://raw.githubusercontent.com/terryz89/iptv-gateway/main/install-o
 Windows PowerShell 示例（软路由以 192.168.8.1 为例）：
 
 ```powershell
-scp "$env:USERPROFILE\Downloads\iptv-gateway-1.3.3.tar.gz" root@192.168.8.1:/tmp/
+scp "$env:USERPROFILE\Downloads\iptv-gateway-1.4.0.tar.gz" root@192.168.8.1:/tmp/
 ssh root@192.168.8.1
 ```
 
@@ -41,8 +41,8 @@ WinSCP 同理：主机 192.168.8.1、端口 22、用户 root、协议选 SCP，
 
 ```sh
 cd /tmp
-tar -xzf iptv-gateway-1.3.3.tar.gz
-cd iptv-gateway-1.3.3
+tar -xzf iptv-gateway-1.4.0.tar.gz
+cd iptv-gateway-1.4.0
 ./install.sh          # 自动装依赖、生成配置和外网令牌、启用服务
 iptv-gateway setup         # 填业务账号/密码、STBID、MAC（或用 Web 管理页）
 ```
@@ -51,10 +51,10 @@ iptv-gateway setup         # 填业务账号/密码、STBID、MAC（或用 Web �
 
 ```sh
 # 新版 OpenWrt（apk 系统）
-apk add --allow-untrusted ./iptv-gateway-1.3.3-r1.apk
+apk add --allow-untrusted ./iptv-gateway-1.4.0-r1.apk
 
 # 老版 OpenWrt（opkg 系统）
-opkg install ./iptv-gateway_1.3.3_all.ipk
+opkg install ./iptv-gateway_1.4.0_all.ipk
 ```
 
 安装包会保留已有 `/etc/iptv-gateway/iptv-gateway.conf`，不会覆盖账号和令牌。
@@ -99,7 +99,7 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
 
 ## 更新日志
 
-- v1.3.3（2026-12-28）：“保存并重启服务”按钮改名为“保存并应用”。
+- v1.4.0（2026-12-28）：“保存并重启服务”按钮改名为“保存并应用”。
 - v1.2.4（2026-12-28）：删除管理页页眉的旧说明文字。
 - v1.2.3（2026-12-28）：Web 管理页可外网登录：设置管理账号 `ADMIN_USER`（默认 admin）和管理密码
   `ADMIN_PASS` 后，外网打开 `http://<DDNS>:7090/` 输账号密码登录（7 天会话）。
@@ -132,7 +132,7 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
 
 ## 更新日志
 
-- v1.3.3（2026-12-29）：合并高清/标清同名频道（默认开，LuCI/Web 管理页
+- v1.4.0（2026-12-29）：合并高清/标清同名频道（默认开，LuCI/Web 管理页
   可关）：播放列表里同名频道只列一条，播放时逐条探测各线路，优先用高清，
   不通降级标清（4K/超高清不参与合并，单独列出），不通自动降级到下一条；
   探测结果缓存 30 分钟。组播导出仍是全部原始频道。

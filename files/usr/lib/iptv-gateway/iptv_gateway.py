@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -1190,6 +1190,8 @@ class Gateway:
         return self.operator.channels
 
     def login_and_warm(self):
+        threading.Thread(target=self._probe_merged_lines,
+                         daemon=True).start()
         if not self.enabled:
             log("iptv-gateway is disabled; admin page only, no operator login")
             return
@@ -1225,10 +1227,17 @@ class Gateway:
                 % (primary["epg_name"], primary["epg_name"],
                    primary["group"], catch, display))
             if len(cands) > 1:
-                # merged HD/SD: gateway probes and picks the highest
-                # resolution line that actually carries traffic
-                lines.append("http://%s:%d%s/live?ch=%s"
-                             % (host, port, prefix, primary["id"]))
+                # merged HD/SD: direct URL of the line chosen from
+                # background probe results (highest resolution that
+                # carries traffic). No probe/redirect at open time.
+                chosen = self.chosen_line(cands)
+                if cfg.get("LIVE_MODE") == "rtp2httpd":
+                    lines.append("http://%s:%d/udp/%s" % (
+                        host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
+                        chosen["multicast"]))
+                else:
+                    lines.append("http://%s:%d%s/udp/%s" % (
+                        host, port, prefix, chosen["multicast"]))
             elif cfg.get("LIVE_MODE") == "rtp2httpd":
                 lines.append("http://%s:%d/udp/%s" % (
                     host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
@@ -1237,6 +1246,44 @@ class Gateway:
                 lines.append("http://%s:%d%s/udp/%s" % (
                     host, port, prefix, primary["multicast"]))
         return "\n".join(lines) + "\n"
+
+    def chosen_line(self, cands):
+        """Highest-resolution candidate whose last background probe
+        was OK; unknown (never probed) counts as OK for the highest,
+        so a fresh start still prefers HD."""
+        for c in cands:
+            cached = self._live_probe_cache.get(c["multicast"])
+            if cached is None or cached[1]:
+                return c
+        return cands[0]
+
+    def _probe_merged_lines(self):
+        """Background: probe every merged HD/SD line so playlist
+        generation can pick the highest working resolution without
+        probing (or redirecting) at open time."""
+        while True:
+            try:
+                if self.enabled:
+                    for _primary, cands in merge_channels(
+                            self.operator.channels):
+                        if len(cands) < 2:
+                            continue
+                        for c in cands:
+                            mcast = parse_multicast(c["multicast"])
+                            ok = False
+                            if mcast:
+                                try:
+                                    ok = probe_multicast(
+                                        mcast[0], mcast[1],
+                                        self.hub.iface, seconds=1.5,
+                                        early_ok=20)["ok"]
+                                except Exception:
+                                    ok = False
+                            self._live_probe_cache[c["multicast"]] = \
+                                (time.time(), ok)
+            except Exception as ex:
+                log("merged line probe failed: %s" % ex)
+            time.sleep(600)
 
     def pick_live(self, channel_id):
         """Pick a merged channel's line: highest resolution first,
