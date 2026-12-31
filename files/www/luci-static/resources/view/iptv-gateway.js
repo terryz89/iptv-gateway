@@ -172,7 +172,7 @@ return view.extend({
 				E('img', {
 					'src': API + '/operator-logo.png',
 					'alt': '',
-					'style': 'height:33px;margin-left:auto;margin-right:110px',
+					'style': 'height:33px;margin-left:69px',
 					'error': function(ev) { ev.target.style.display = 'none'; }
 				})
 			]),
