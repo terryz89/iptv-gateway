@@ -20,6 +20,7 @@ One self-contained service (Python 3 standard library + openssl for 3DES):
 Secrets live only in the config file (chmod 600). Nothing account
 specific is baked into this program.
 """
+import base64
 import concurrent.futures
 import csv
 import datetime
