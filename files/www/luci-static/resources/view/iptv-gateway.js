@@ -162,13 +162,19 @@ return view.extend({
 
 		var page = E('div', {}, [
 			E('h2', {}, [ 'IPTV Gateway' ]),
-			E('p', {}, [
+			E('div', { 'style': 'display:flex;align-items:center;margin:1em 0' }, [
 				E('a', {
 					'class': 'btn cbi-button cbi-button-action',
 					'href': API + '/',
 					'target': '_blank',
 					'rel': 'noopener'
-				}, [ '打开 Web 管理页（频道表 / 组播探测 / 日志）' ])
+				}, [ '打开 Web 管理页（频道表 / 组播探测 / 日志）' ]),
+				E('img', {
+					'src': API + '/operator-logo.png',
+					'alt': '',
+					'style': 'height:33px;margin-left:auto;margin-right:110px',
+					'error': function(ev) { ev.target.style.display = 'none'; }
+				})
 			]),
 			statusBox,
 			E('div', { 'class': 'cbi-section' }, [
