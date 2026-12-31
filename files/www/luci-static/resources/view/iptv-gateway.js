@@ -32,7 +32,7 @@ var FIELDS = [
 	[ 'STBID', '机顶盒 STBID' ],
 	[ 'MAC', '机顶盒 MAC' ],
 	[ 'UPSTREAM_IFACE', '光猫侧接口 UPSTREAM_IFACE' ],
-	[ 'STB_IP', '机顶盒侧 IP STB_IP（光猫侧地址）' ],
+	[ 'STB_IP', '机顶盒侧 IP STB_IP（留空自动取上游接口地址）' ],
 	[ 'PORT', '服务端口 PORT' ],
 	[ 'TOKEN', '外网访问令牌 TOKEN' ],
 	[ 'ADMIN_USER', '管理账号 ADMIN_USER（外网登录管理页）' ],

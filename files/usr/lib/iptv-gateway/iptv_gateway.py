@@ -49,7 +49,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -59,7 +59,7 @@ DEFAULTS = {
     "PASS": "",
     "STBID": "",
     "MAC": "",
-    "STB_IP": "192.168.1.5",
+    "STB_IP": "",                    # empty = auto-detect from UPSTREAM_IFACE
     # network
     "UPSTREAM_IFACE": "eth0",       # optical/IPTV side interface
     "MULTICAST_IFACE": "",          # empty = same as UPSTREAM_IFACE
@@ -398,7 +398,8 @@ class OperatorClient:
         cfg = self.cfg
         key = (cfg["PASS"] + "0" * 24)[:24]
         plain = "12345678$%s$%s$%s$%s$%s$$CTC" % (
-            encry_token, cfg["USERID"], cfg["STBID"], cfg["STB_IP"],
+            encry_token, cfg["USERID"], cfg["STBID"],
+            cfg.get("STB_IP") or iface_ipv4(cfg.get("UPSTREAM_IFACE", "")),
             cfg["MAC"])
         p = subprocess.run(
             ["openssl", "enc", "-des-ede3-ecb", "-K", key.encode().hex()],
@@ -2001,7 +2002,7 @@ a{color:#1450a0}
 placeholder="AA:BB:CC:DD:EE:FF"></div>
 </div><div class="row">
 <div><label>光猫侧接口 UPSTREAM_IFACE</label><input name="UPSTREAM_IFACE"></div>
-<div><label>机顶盒侧 IP STB_IP（光猫侧地址）</label><input name="STB_IP"></div>
+<div><label>机顶盒侧 IP STB_IP（留空自动取上游接口地址）</label><input name="STB_IP"></div>
 </div><div class="row">
 <div><label>服务端口 PORT</label><input name="PORT" inputmode="numeric"></div>
 <div><label>外网访问令牌 TOKEN</label><input name="TOKEN" autocomplete="off"></div>
