@@ -79,7 +79,8 @@ DEFAULTS = {
     "FALLBACK_RTP2HTTPD": "1",
     "MERGE_CHANNELS": "1",
     "SYMBOLIC_PLAY": "0",           # playlist uses /play/<key> URLs
-    "LOGO_BASE": "https://epg.112114.xyz/logo",  # public logo source          # merge HD/SD duplicates in playlist,
+    "LOGO_BASE": "https://epg.112114.xyz/logo",  # public logo source; empty = no logos
+    "LOGO_CACHE": "1",              # 1=serve logos via local disk cache (/logo/), 0=external URL direct
                                     # prefer highest resolution, fall back
     # operator endpoints (Beijing Unicom defaults)
     "AUTH_SRV": "http://210.13.0.147:8080",
@@ -686,6 +687,69 @@ def logo_url(cfg, channel):
     return "%s/%s.png" % (base, urllib.parse.quote(name))
 
 
+# 1x1 transparent PNG served while a logo is missing/unfetchable, so
+# players never stall the channel list on a slow external logo host.
+LOGO_PLACEHOLDER = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+_logo_locks = {}
+_logo_locks_guard = threading.Lock()
+
+
+def logo_cache_path(cfg, name):
+    safe = re.sub(r"[^0-9A-Za-z._\u4e00-\u9fff-]", "_", name)[:80]
+    return os.path.join(cfg.get("DATA_DIR") or "/var/lib/iptv-gateway",
+                        "logos", safe + ".png")
+
+
+def fetch_logo(cfg, name):
+    """Return cached logo bytes for channel base name, fetching from
+    LOGO_BASE once and caching on disk (7d fresh, 1d negative).
+    Returns placeholder bytes when unavailable; never raises."""
+    base = (cfg.get("LOGO_BASE") or "").rstrip("/")
+    if not base or not name:
+        return LOGO_PLACEHOLDER
+    path = logo_cache_path(cfg, name)
+    try:
+        st = os.stat(path)
+        age = time.time() - st.st_mtime
+        if st.st_size > 0 and age < 7 * 86400:
+            with open(path, "rb") as f:
+                return f.read()
+        if st.st_size == 0 and age < 86400:
+            return LOGO_PLACEHOLDER
+    except OSError:
+        pass
+    with _logo_locks_guard:
+        lock = _logo_locks.setdefault(name, threading.Lock())
+    with lock:  # single-flight per logo
+        try:
+            st = os.stat(path)
+            if st.st_size > 0 and time.time() - st.st_mtime < 7 * 86400:
+                with open(path, "rb") as f:
+                    return f.read()
+        except OSError:
+            pass
+        data = b""
+        try:
+            req = urllib.request.Request(
+                "%s/%s.png" % (base, urllib.parse.quote(name)),
+                headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as r:
+                data = r.read(512 * 1024)
+            if not data.startswith(b"\x89PNG"):
+                data = b""
+        except Exception:
+            data = b""
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)  # empty file = negative cache
+        except OSError:
+            pass
+        return data or LOGO_PLACEHOLDER
+
+
 def channel_key(channel):
     return str(channel.get("id") or channel_base_name(channel.get("name", "")))
 
@@ -867,7 +931,7 @@ class _Group:
             self.addr, self.port, self.packets, self.bytes))
 
     def subscribe(self):
-        q = queue.Queue(maxsize=1024)
+        q = queue.Queue(maxsize=4096)
         with self.lock:
             self.clients.add(q)
             self.last_client_at = time.time()
@@ -1262,14 +1326,23 @@ class Gateway:
                          '?ch=%s&b={utc:YmdHMS}&e={utcend:YmdHMS}"'
                          % (host, port, prefix, primary["id"]))
             display = cands[0]["name"]
-            logo = logo_url(cfg, cands[0])
+            if cfg.get("LOGO_CACHE") != "0" and cfg.get("LOGO_BASE"):
+                lname = epg_name(channel_base_name(display))
+                logo = "http://%s:%d%s/logo/%s.png" % (
+                    host, port, prefix, urllib.parse.quote(lname))
+            else:
+                logo = logo_url(cfg, cands[0])
             logo_attr = ' tvg-logo="%s"' % logo if logo else ""
             lines.append(
                 '#EXTINF:-1 tvg-id="%s" tvg-name="%s"%s quality="%s" group-title="%s"%s,%s'
                 % (primary["epg_name"], primary["epg_name"], logo_attr,
                    quality_label(display), primary["group"], catch, display))
             if symbolic is None:
-                symbolic = cfg.get("SYMBOLIC_PLAY") == "1"
+                # Symbolic /play/ forces the Python relay; LAN clients
+                # go direct via rtp2httpd (smoother), only external
+                # token clients get symbolic + failover. Explicit
+                # ?symbolic=1/0 still overrides.
+                symbolic = cfg.get("SYMBOLIC_PLAY") == "1" and bool(token)
             if symbolic:
                 lines.append("http://%s:%d%s/play/%s" % (
                     host, port, prefix,
@@ -1314,6 +1387,13 @@ class Gateway:
         probing (or redirecting) at open time."""
         while True:
             try:
+                if self.enabled and any(
+                        g["clients"] for g in self.hub.stats()):
+                    # Probing joins extra multicast groups; while a
+                    # client is watching that can exhaust the
+                    # operator group limit and starve live channels.
+                    time.sleep(60)
+                    continue
                 if self.enabled:
                     for _primary, cands in merge_channels(
                             self.operator.channels):
@@ -1486,31 +1566,51 @@ class Gateway:
             pp_url = self.cfg.get("PP_EPG_URL") or ""
             if empty and pp_url:
                 try:
+                    import xml.etree.ElementTree as _ET
                     req = urllib.request.Request(
-                        pp_url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=20) as r:
-                        raw = r.read()
-                    if pp_url.endswith(".gz"):
-                        import gzip as _gz
-                        raw = _gz.decompress(raw)
-                    pp = raw.decode(errors="replace")
+                        pp_url, headers={"User-Agent": "Mozilla/5.0",
+                                         "Accept-Encoding": "gzip"})
                     def _norm(x):
-                        return re.sub(r"[-+＋ ]", "", x).upper()
+                        return re.sub(r"[-+\uff0b ]", "", x).upper()
                     want = {_norm(n): n for n in empty}
                     got = 0
-                    for m in re.finditer(
-                            r'<programme channel="([^"]+)" start="(\d{14})[^"]*" '
-                            r'stop="(\d{14})[^"]*">\s*<title[^>]*>([^<]*)</title>', pp):
-                        ch, st, et, title = m.groups()
-                        name = want.get(_norm(ch))
-                        if not name or not title:
-                            continue
-                        by_name[name].append(
-                            '<programme start="%s +0800" stop="%s +0800" '
-                            'channel="%s"><title>%s</title></programme>'
-                            % (st, et, saxutils.escape(name),
-                               saxutils.escape(title)))
-                        got += 1
+                    # Stream-parse: pp.xml is tens of MB; reading it
+                    # whole + regex over it hogged CPU/GIL on J4125.
+                    # iterparse keeps only wanted programmes, capped.
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        stream = r
+                        if pp_url.endswith(".gz") or \
+                                r.headers.get("Content-Encoding") == "gzip":
+                            import gzip as _gz
+                            stream = _gz.GzipFile(fileobj=r)
+                        seen_bytes = [0]
+                        class _Limited:
+                            def __init__(self, f): self.f = f
+                            def read(self, n=-1):
+                                d = self.f.read(n)
+                                seen_bytes[0] += len(d)
+                                if seen_bytes[0] > 64 * 1024 * 1024:
+                                    raise ValueError("pp.xml too large")
+                                return d
+                        for _ev, el in _ET.iterparse(
+                                _Limited(stream), events=("end",)):
+                            if el.tag != "programme":
+                                continue
+                            name = want.get(_norm(el.get("channel") or ""))
+                            if name and len(by_name[name]) < 600:
+                                st = (el.get("start") or "")[:14]
+                                et = (el.get("stop") or "")[:14]
+                                t = el.find("title")
+                                title = (t.text or "") if t is not None else ""
+                                if len(st) == 14 and len(et) == 14 and title:
+                                    by_name[name].append(
+                                        '<programme start="%s +0800" '
+                                        'stop="%s +0800" channel="%s">'
+                                        '<title>%s</title></programme>'
+                                        % (st, et, saxutils.escape(name),
+                                           saxutils.escape(title)))
+                                    got += 1
+                            el.clear()
                     if got:
                         log("epg pp.xml fill: %d programmes from %s"
                             % (got, pp_url))
@@ -2569,9 +2669,17 @@ def make_handler(gateway):
             return False
 
         def _stream_authorized(self, query, path_token_ok=False):
-            if self._is_lan() and cfg.get("LAN_EXEMPT") == "1":
-                return True
             if path_token_ok:
+                return True
+            # An explicitly presented token must be current, even
+            # from LAN: after rotation the old content-style
+            # ?token= URL dies immediately instead of falling
+            # through the LAN exemption.
+            if query.get("token"):
+                token = cfg.get("TOKEN") or ""
+                return bool(token) and hmac.compare_digest(
+                    query["token"][0], token)
+            if self._is_lan() and cfg.get("LAN_EXEMPT") == "1":
                 return True
             token = cfg.get("TOKEN") or ""
             given = query.get("token", [""])[0]
@@ -2646,7 +2754,7 @@ def make_handler(gateway):
                 if path in ("/playlist.m3u", "/multicast.m3u",
                             "/multicast.json", "/multicast.csv",
                             "/epg.xml", "/tv", "/live") or \
-                        path.startswith(("/udp/", "/rtp/", "/play/")):
+                        path.startswith(("/udp/", "/rtp/", "/play/", "/logo/")):
                     if not gateway.enabled:
                         return self._send(503, "iptv-gateway is disabled")
                     if not self._stream_authorized(q, path_token_ok):
@@ -2683,6 +2791,7 @@ def make_handler(gateway):
                     "results": list(job["results"].values())})
             if path == "/api/config":
                 out = {k: cfg.get(k, "") for k in DEFAULTS}
+                out["TOKEN_MODE"] = cfg.get("TOKEN_MODE") or "link"
                 out["PASS"] = ""            # never echo the password
                 out["pass_set"] = bool(cfg.get("PASS"))
                 out["ADMIN_PASS"] = ""
@@ -2723,6 +2832,19 @@ def make_handler(gateway):
                 return self._relay_multicast(*mcast)
             if path == "/live":
                 return self._relay_live(host, q, token)
+            if path.startswith("/logo/"):
+                lname = urllib.parse.unquote(path[6:])
+                if lname.endswith(".png"):
+                    lname = lname[:-4]
+                body = fetch_logo(cfg, lname)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control",
+                                 "public, max-age=604800")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path.startswith("/play/"):
                 key = urllib.parse.unquote(path[6:])
                 return self._relay_play(host, key)
@@ -2747,6 +2869,41 @@ def make_handler(gateway):
             mcast = parse_multicast(picked["multicast"])
             return self._relay_multicast(*mcast)
 
+        def _pump_coalesced(self, client_q, first, stall_timeout):
+            # Batch ~64KB / 70ms like rtp2httpd instead of writing
+            # every 1316B TS packet: per-packet wfile.write from
+            # Python starves the player and stutters (1.4.2 symbolic
+            # play forced this path even in rtp2httpd live mode).
+            # Returns True on stall (no data for stall_timeout).
+            try:
+                self.connection.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            buf = bytearray(first)
+            deadline = time.time() + stall_timeout
+            while True:
+                wait = 0.07
+                try:
+                    chunk = client_q.get(timeout=wait)
+                    buf += chunk
+                    deadline = time.time() + stall_timeout
+                    # drain whatever is already queued without waiting
+                    while len(buf) < 65536:
+                        try:
+                            buf += client_q.get_nowait()
+                        except queue.Empty:
+                            break
+                except queue.Empty:
+                    if time.time() >= deadline and not buf:
+                        return True
+                if len(buf) >= 65536 or (buf and
+                        time.time() >= deadline - stall_timeout + 0.07):
+                    self.wfile.write(bytes(buf))
+                    del buf[:]
+                    if time.time() >= deadline:
+                        return True
+
         def _relay_play(self, host, key):
             # Symbolic play + in-play failover: candidates in
             # resolution order; if a line yields no data within 4s
@@ -2769,7 +2926,7 @@ def make_handler(gateway):
                 group, client_q = gateway.hub.subscribe(*mcast)
                 try:
                     try:
-                        first = client_q.get(timeout=4)
+                        first = client_q.get(timeout=2)
                     except queue.Empty:
                         log("play failover: %s no data, next line" % c["name"])
                         continue
@@ -2779,14 +2936,8 @@ def make_handler(gateway):
                         self.send_header("Cache-Control", "no-cache")
                         self.end_headers()
                         sent = True
-                    self.wfile.write(first)
-                    while True:
-                        try:
-                            chunk = client_q.get(timeout=8)
-                        except queue.Empty:
-                            log("play failover: %s stalled, next line" % c["name"])
-                            break
-                        self.wfile.write(chunk)
+                    if self._pump_coalesced(client_q, first, 5):
+                        log("play failover: %s stalled, next line" % c["name"])
                     if c is cands[-1]:
                         return
                 finally:
@@ -2809,13 +2960,7 @@ def make_handler(gateway):
                 self.send_header("Content-Type", "video/MP2T")
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
-                self.wfile.write(first)
-                while True:
-                    try:
-                        chunk = client_q.get(timeout=20)
-                    except queue.Empty:
-                        break
-                    self.wfile.write(chunk)
+                self._pump_coalesced(client_q, first, 20)
             finally:
                 group.unsubscribe(client_q)
 
@@ -2955,7 +3100,8 @@ def make_handler(gateway):
             log("admin login ok from %s" % self.client_address[0])
 
         def _api_save_config(self, body):
-            for key in DEFAULTS:
+            old = dict(cfg)
+            for key in list(DEFAULTS) + ["TOKEN_MODE"]:
                 if key in body and body[key] is not None:
                     value = str(body[key]).strip()
                     if key in ("PASS", "ADMIN_PASS") and value == "":
@@ -2967,8 +3113,19 @@ def make_handler(gateway):
             if body.get("generate_token"):
                 cfg["TOKEN"] = secrets.token_hex(16)
             save_config(cfg)
+            changed = {k for k in set(old) | set(cfg)
+                       if str(old.get(k, "")) != str(cfg.get(k, ""))}
+            # Token-only changes apply hot: cfg is read per request,
+            # so the old token dies and new subscription/channel/EPG
+            # URLs carry the new token immediately, no restart.
+            hot = changed <= {"TOKEN", "TOKEN_MODE", "SYMBOLIC_PLAY"}
             log("config saved via web UI")
-            self._json(200, {"ok": True, "restarting": True})
+            self._json(200, {"ok": True, "restarting": not hot,
+                             "TOKEN": cfg.get("TOKEN") or "",
+                             "TOKEN_MODE": cfg.get("TOKEN_MODE") or "link",
+                             "PORT": cfg.get("PORT") or "7090"})
+            if hot:
+                return
             # restart to apply (procd respawns us); fall back to re-exec
             def restart():
                 time.sleep(0.5)
@@ -3114,26 +3271,30 @@ async function loadStatus(){
    '（'+(s.upstream_ip||'无地址')+'）· 直播 '+s.live_mode+' · 回看 '+
    s.catchup_mode+' · 令牌 '+(s.token_set?'已设置':'未设置，外网将被拒绝')+
    (s.last_error?' · 最近错误：'+s.last_error:'');
-  const base=location.protocol+'//'+location.hostname+':'+s.port;
-  $('lanurl').textContent=base+'/playlist.m3u';
-  $('mcasturl').textContent=base+'/multicast.m3u';
-  $('epgurl').textContent=base+'/epg.xml';
+  renderUrls({PORT:s.port});
  }catch(e){$('statusline').textContent='状态读取失败：'+e.message}
 }
+let lastCfg={};
+function renderUrls(c){lastCfg=Object.assign({},lastCfg,c||{});
+ const base=location.protocol+'//'+location.hostname+':'+(lastCfg.PORT||7090);
+ const t=lastCfg.TOKEN?encodeURIComponent(lastCfg.TOKEN):'';
+ $('lanurl').textContent=base+'/playlist.m3u';
+ $('mcasturl').textContent=base+'/multicast.m3u';
+ $('epgurl').textContent=t?(lastCfg.TOKEN_MODE==='content'?base+'/epg.xml?token='+t:base+'/t/'+t+'/epg.xml'):base+'/epg.xml';
+ $('exturl').textContent=t?(lastCfg.TOKEN_MODE==='content'?base+'/playlist.m3u?token='+t:base+'/t/'+t+'/playlist.m3u'):'未设置令牌';}
 async function loadCfg(){const c=await jget('/api/config');
  const f=$('cfgform');for(const k in c){if(f.elements[k])f.elements[k].value=c[k]||''}
  f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';f.elements.SYMBOLIC_PLAY.checked=c.SYMBOLIC_PLAY==='1';
- const base=location.protocol+'//'+location.hostname+':'+(c.PORT||7090);
- $('exturl').textContent=c.TOKEN?base+'/t/'+encodeURIComponent(c.TOKEN)+'/playlist.m3u':'未设置令牌';}
+ renderUrls(c);}
 function cfgBody(){const f=$('cfgform'),b={};
  for(const el of f.elements){if(el.name)b[el.name]=el.type==='checkbox'?(el.checked?'1':'0'):el.value}return b}
 async function saveCfg(ev){ev.preventDefault();
- try{await jpost('/api/config',cfgBody());
-  $('cfgmsg').textContent='已保存，服务重启中，几秒后刷新页面。';
+ try{const r=await jpost('/api/config',cfgBody());renderUrls(r);
+  $('cfgmsg').textContent=r.restarting?'已保存，服务重启中，订阅地址已更新。':'已保存并立即生效，订阅地址已更新。';
  }catch(e){$('cfgmsg').textContent='保存失败：'+e.message}return false}
 async function genToken(){const b=cfgBody();b.generate_token=true;
- try{await jpost('/api/config',b);
-  $('cfgmsg').textContent='新令牌已生成并保存，服务重启中；旧的外网订阅地址随即失效，需重新生成。';
+ try{const r=await jpost('/api/config',b);renderUrls(r);
+  $('cfgmsg').textContent='新令牌已生成并立即生效，订阅地址已更新；旧地址失效。';
  }catch(e){$('cfgmsg').textContent='失败：'+e.message}}
 async function doLogin(){try{await jpost('/api/login');
  await loadStatus();await loadChannels();alert('登录成功，频道/组播已更新');
@@ -3162,6 +3323,7 @@ async function probeAll(){await jpost('/api/probe_all',{seconds:2});
 async function loadLogs(){const rows=await jget('/api/logs');
  $('logs').textContent=rows.join('\n')||'暂无日志'}
 loadStatus();loadCfg();loadChannels();loadLogs();
+setInterval(()=>jget('/api/config').then(renderUrls).catch(()=>{}),5000);
 </script></body></html>
 """
 
@@ -3189,6 +3351,23 @@ def serve(cfg):
         log("WARNING: TOKEN not set; external access is denied until "
             "you generate one in the web UI")
     threading.Thread(target=gateway.login_and_warm, daemon=True).start()
+    def _prewarm_logos():
+        # Fill the disk logo cache in the background (throttled) so
+        # the first channel-list render never waits on the external
+        # logo host.
+        for _ in range(60):
+            if gateway.channels():
+                break
+            time.sleep(5)
+        if cfg.get("LOGO_CACHE") == "0" or not cfg.get("LOGO_BASE"):
+            return
+        names = {epg_name(channel_base_name(c["name"]))
+                 for c in gateway.channels() if c.get("multicast")}
+        for n in sorted(names):
+            fetch_logo(cfg, n)
+            time.sleep(0.05)
+        log("logo cache prewarm done: %d logos" % len(names))
+    threading.Thread(target=_prewarm_logos, daemon=True).start()
 
     def heartbeat_loop():
         while True:

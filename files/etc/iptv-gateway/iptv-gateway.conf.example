@@ -48,3 +48,25 @@ PP_EPG_URL=https://epg.163189.xyz/pp.xml
 
 DATA_DIR=/var/lib/iptv-gateway
 IMPORT_M3U=/etc/iptv-gateway/multicast.m3u
+
+# 内置中继调优（参照 rtp2httpd；rtp2httpd 模式用它自己的设置）
+# 最大并发路数，超限 503；0=不限
+MAX_CLIENTS=10
+# 工作线程数（短请求池，流媒体独立线程）
+WORKERS=2
+# 组播接收缓冲（字节）
+UDP_RCVBUF_SIZE=4194304
+# 缓冲池上限（字节/客户端队列；0=默认队列）
+BUFFER_POOL_MAX_SIZE=65536
+# 零拷贝发送 MSG_ZEROCOPY：1=开 0=关
+ZEROCOPY=0
+# 组播重加入间隔（秒；0=关）
+MCAST_REJOIN_INTERVAL=0
+# 日志级别：error/warn/info/debug
+LOG_LEVEL=info
+
+# 台标源（留空=不带台标）；LOGO_CACHE=1 本地缓存代理，0=外链直连
+LOGO_BASE=https://epg.112114.xyz/logo
+LOGO_CACHE=1
+# 符号播放 /play/：1=仅外网 token 订阅用（容错切源），局域网直连 rtp2httpd
+SYMBOLIC_PLAY=1

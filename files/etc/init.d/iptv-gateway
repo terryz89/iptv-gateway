@@ -7,7 +7,7 @@ USE_PROCD=1
 start_service() {
 	mkdir -p /var/lib/iptv-gateway /etc/iptv-gateway
 	procd_open_instance
-	procd_set_param command /usr/bin/python3 /usr/lib/iptv-gateway/iptv_gateway.py serve
+	procd_set_param command /usr/bin/iptv-gateway serve
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

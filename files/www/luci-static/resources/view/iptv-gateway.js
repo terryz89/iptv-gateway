@@ -61,7 +61,33 @@ return view.extend({
 		});
 
 		var logoImg = null;
-		function refresh() {
+
+		var lastCfg = {};
+		function updateSub(c) {
+			lastCfg = Object.assign({}, lastCfg, c || {});
+			var port = lastCfg.PORT || 7090;
+			var base = 'http://' + location.hostname + ':' + port;
+			var lan = document.getElementById('iptv-lan-sub');
+			var ext = document.getElementById('iptv-ext-sub');
+			if (lan) lan.textContent = '家里订阅：' + base +
+				'/playlist.m3u · 节目单：' + base + '/epg.xml';
+			if (ext) ext.textContent =
+				'出门订阅（把主机名换成 DDNS 域名）：' + (lastCfg.TOKEN_MODE === 'content'
+					? base + '/playlist.m3u?token=' +
+						(lastCfg.TOKEN ? encodeURIComponent(lastCfg.TOKEN) : '<令牌>')
+					: base + '/t/' +
+						(lastCfg.TOKEN ? encodeURIComponent(lastCfg.TOKEN) : '<令牌>') +
+						'/playlist.m3u');
+			if (inputs.TOKEN && document.activeElement !== inputs.TOKEN &&
+					lastCfg.TOKEN !== undefined)
+				inputs.TOKEN.value = lastCfg.TOKEN || '';
+		}
+		function withMode(c) {
+			return Object.assign({}, c, { TOKEN_MODE: c.TOKEN_MODE || 'link' });
+		}
+
+		function refresh(attempt) {
+			attempt = attempt || 0;
 			return Promise.all([ apiGet('/api/status'), apiGet('/api/config') ])
 			.then(function(res) {
 				var s = res[0], c = res[1];
@@ -82,17 +108,9 @@ return view.extend({
 					' · 回看 ' + s.catchup_mode +
 					' · 令牌 ' + (c.TOKEN ? '已设置' : '未设置')
 				]));
-				statusBox.appendChild(E('p', {}, [
-					'家里订阅：http://' + location.hostname +
-					':7090/playlist.m3u · 节目单：http://' +
-					location.hostname + ':7090/epg.xml'
-				]));
-				statusBox.appendChild(E('p', {}, [
-					'出门订阅（把主机名换成 DDNS 域名）：http://' +
-					location.hostname + ':7090/t/' +
-					(c.TOKEN ? encodeURIComponent(c.TOKEN) : '<令牌>') +
-					'/playlist.m3u'
-				]));
+				statusBox.appendChild(E('p', { 'id': 'iptv-lan-sub' }, []));
+				statusBox.appendChild(E('p', { 'id': 'iptv-ext-sub' }, []));
+				updateSub(withMode(c));
 				FIELDS.forEach(function(f) {
 					if (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') {
 						inputs[f[0]].value = '';
@@ -103,6 +121,10 @@ return view.extend({
 					}
 				});
 			}).catch(function(e) {
+				if (attempt < 5) {
+					setTimeout(function() { refresh(attempt + 1); }, 2000);
+					return;
+				}
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
 				statusBox.appendChild(E('p', {}, [
@@ -148,9 +170,12 @@ return view.extend({
 				E('button', {
 					'class': 'btn cbi-button cbi-button-apply',
 					'click': function() {
-						apiPost('/api/config', collect()).then(function() {
-							ui.addNotification(null, E('p', '已保存，服务正在重启，几秒后刷新状态。'), 'info');
-							setTimeout(refresh, 4000);
+						apiPost('/api/config', collect()).then(function(r) {
+							updateSub(r);
+							ui.addNotification(null, E('p', r.restarting
+								? '已保存，服务正在重启；订阅地址已按新令牌更新。'
+								: '已保存并立即生效，订阅地址已更新。'), 'info');
+							setTimeout(refresh, r.restarting ? 4000 : 1000);
 						}).catch(function(e) {
 							ui.addNotification(null, E('p', '保存失败：' + e.message), 'error');
 						});
@@ -164,9 +189,14 @@ return view.extend({
 						b.TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(16)))
 							.map(function(x) { return x.toString(16).padStart(2, '0'); }).join('');
 						inputs.TOKEN.value = b.TOKEN;
-						apiPost('/api/config', b).then(function() {
-							ui.addNotification(null, E('p', '新令牌已生成并保存；外网订阅地址要换新令牌。'), 'info');
-							setTimeout(refresh, 4000);
+						apiPost('/api/config', b).then(function(r) {
+							updateSub(r);
+							ui.addNotification(null, E('p', r.restarting
+								? '新令牌已生成，服务正在重启；出门订阅地址已换新令牌。'
+								: '新令牌已生成并立即生效；出门订阅地址已换新令牌。'), 'info');
+							setTimeout(refresh, r.restarting ? 4000 : 1000);
+						}).catch(function(e) {
+							ui.addNotification(null, E('p', '生成失败：' + e.message), 'error');
 						});
 					}
 				}, [ '生成新令牌并保存' ]),
@@ -185,12 +215,21 @@ return view.extend({
 				' ',
 				E('button', {
 					'class': 'btn cbi-button',
-					'click': refresh
+					'click': function() { refresh(); }
 				}, [ '刷新状态' ])
 			])
 		]);
 
 		refresh();
+		var pollTimer = setInterval(function() {
+			if (!document.contains(statusBox)) {
+				clearInterval(pollTimer);
+				return;
+			}
+			apiGet('/api/config').then(function(c) {
+				updateSub(withMode(c));
+			}).catch(function() {});
+		}, 5000);
 		return page;
 	},
 
