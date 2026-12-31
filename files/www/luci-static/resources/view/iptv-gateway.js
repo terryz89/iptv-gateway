@@ -60,35 +60,6 @@ return view.extend({
 			]);
 		});
 
-		var liveMode = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'builtin' }, [ 'builtin 内置组播转单播' ]),
-			E('option', { 'value': 'rtp2httpd' }, [ 'rtp2httpd 借道（带 FCC 快换台）' ])
-		]);
-		var catchupMode = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'builtin' }, [ 'builtin 内置 RTSP 中继' ]),
-			E('option', { 'value': 'rtp2httpd' }, [ 'rtp2httpd 借道' ])
-		]);
-		inputs['LIVE_MODE'] = liveMode;
-		inputs['CATCHUP_MODE'] = catchupMode;
-
-		var mergeInput = E('input', {
-			'type': 'checkbox',
-			'class': 'cbi-input-checkbox'
-		});
-		inputs['MERGE_CHANNELS'] = mergeInput;
-		formRows.push(E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '合并高清/标清同名频道（4K单独列）' ]),
-			E('div', { 'class': 'cbi-value-field' }, [ mergeInput ])
-		]));
-		formRows.push(E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '直播模式' ]),
-			E('div', { 'class': 'cbi-value-field' }, [ liveMode ])
-		]));
-		formRows.push(E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '回看模式' ]),
-			E('div', { 'class': 'cbi-value-field' }, [ catchupMode ])
-		]));
-
 		var logoImg = null;
 		function refresh() {
 			return Promise.all([ apiGet('/api/status'), apiGet('/api/config') ])
@@ -131,9 +102,6 @@ return view.extend({
 						inputs[f[0]].value = c[f[0]] || '';
 					}
 				});
-				liveMode.value = c.LIVE_MODE || 'builtin';
-				catchupMode.value = c.CATCHUP_MODE || 'builtin';
-				mergeInput.checked = c.MERGE_CHANNELS !== '0';
 			}).catch(function(e) {
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
@@ -148,7 +116,7 @@ return view.extend({
 			var body = {};
 			Object.keys(inputs).forEach(function(k) { body[k] = inputs[k].value; });
 			body.ENABLED = '1';
-			body.MERGE_CHANNELS = mergeInput.checked ? '1' : '0';
+			body.MERGE_CHANNELS = '1';
 			return body;
 		}
 
@@ -170,7 +138,7 @@ return view.extend({
 			]),
 			statusBox,
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('配置') ])
+				E('h3', {}, [ _('账号配置') ])
 			].concat(formRows)),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
 				'项目地址：',

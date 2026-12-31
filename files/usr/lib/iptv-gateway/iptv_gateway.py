@@ -2882,28 +2882,9 @@ a{color:#1450a0}
 避免 APTV 丢掉 <span class="mono">?token=</span> 查询参数；带令牌的地址等于钥匙，
 不要公开分享。在家不要用 DDNS 域名版（绕公网回程会被挡）。</p></div>
 
-<div class="card"><h2>配置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
+<div class="card"><h2>设置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
 <p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（4K 单独列；优先高清，不通自动降级）</label></p>
 <div class="row">
-<div><label>业务账号 USERID（形如 01-xxxxxxxxxxx-01）</label>
-<input name="USERID" autocomplete="off"></div>
-<div><label>业务密码 PASS（留空表示不修改）</label>
-<input name="PASS" type="password" autocomplete="new-password"></div>
-</div><div class="row">
-<div><label>机顶盒 STBID</label><input name="STBID" autocomplete="off"></div>
-<div><label>机顶盒 MAC</label><input name="MAC" autocomplete="off"
-placeholder="AA:BB:CC:DD:EE:FF"></div>
-</div><div class="row">
-<div><label>光猫侧接口 UPSTREAM_IFACE</label><input name="UPSTREAM_IFACE"></div>
-<div><label>机顶盒侧 IP STB_IP（留空自动取上游接口地址）</label><input name="STB_IP"></div>
-</div><div class="row">
-<div><label>服务端口 PORT</label><input name="PORT" inputmode="numeric"></div>
-<div><label>外网访问令牌 TOKEN</label><input name="TOKEN" autocomplete="off"></div>
-<div><label>管理账号 ADMIN_USER（外网登录管理页）</label>
-<input name="ADMIN_USER" autocomplete="username"></div>
-<div><label>管理密码 ADMIN_PASS（外网登录管理页，留空不修改）</label>
-<input name="ADMIN_PASS" type="password" autocomplete="new-password"></div>
-</div><div class="row">
 <div><label>直播模式（builtin=内置组播转单播 / rtp2httpd=借道，带 FCC 快换台）</label>
 <select name="LIVE_MODE"><option value="builtin">builtin 内置</option>
 <option value="rtp2httpd">rtp2httpd</option></select></div>
@@ -2912,7 +2893,6 @@ placeholder="AA:BB:CC:DD:EE:FF"></div>
 <option value="rtp2httpd">rtp2httpd</option></select></div>
 </div>
 <button type="submit">保存并应用</button>
-<button type="button" class="ghost" onclick="genToken()">生成新令牌并保存</button>
 <p class="muted" id="cfgmsg"></p></form></div>
 
 <div class="card"><h2>组播获取</h2>
@@ -2983,8 +2963,6 @@ async function loadStatus(){
 }
 async function loadCfg(){const c=await jget('/api/config');
  const f=$('cfgform');for(const k in c){if(f.elements[k])f.elements[k].value=c[k]||''}
- if(c.pass_set)f.elements.PASS.placeholder='已设置，留空不修改';
- if(c.admin_pass_set)f.elements.ADMIN_PASS.placeholder='已设置，留空不修改';
  f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';
  const base=location.protocol+'//'+location.hostname+':'+(c.PORT||7090);
  $('exturl').textContent=c.TOKEN?base+'/t/'+encodeURIComponent(c.TOKEN)+'/playlist.m3u':'未设置令牌';}
