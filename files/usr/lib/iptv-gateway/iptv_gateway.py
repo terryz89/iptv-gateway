@@ -2086,16 +2086,11 @@ def make_handler(gateway):
                     return self._send(200, ADMIN_HTML,
                                       "text/html; charset=utf-8")
                 if path == "/operator-logo.png":
-                    op = detect_operator(cfg)
-                    if not op:
+                    body = OPERATOR_LOGOS.get(detect_operator(cfg))
+                    if not body:
                         return self._send(404, "operator unknown")
-                    logo = os.path.join(os.path.dirname(
-                        os.path.abspath(__file__)), op + ".png")
-                    try:
-                        with open(logo, "rb") as f:
-                            return self._send(200, f.read(), "image/png")
-                    except OSError:
-                        return self._send(404, "not found")
+                    return self._send(200, base64.b64decode(body),
+                                      "image/png")
                 if path == "/health":
                     if not self._stream_authorized(q, path_token_ok):
                         return self._send(403, "forbidden")
