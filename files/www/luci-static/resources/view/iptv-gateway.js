@@ -71,20 +71,11 @@ return view.extend({
 		inputs['LIVE_MODE'] = liveMode;
 		inputs['CATCHUP_MODE'] = catchupMode;
 
-		var enabledInput = E('input', {
-			'type': 'checkbox',
-			'class': 'cbi-input-checkbox'
-		});
-		inputs['ENABLED'] = enabledInput;
 		var mergeInput = E('input', {
 			'type': 'checkbox',
 			'class': 'cbi-input-checkbox'
 		});
 		inputs['MERGE_CHANNELS'] = mergeInput;
-		formRows.unshift(E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '启用 IPTV Gateway' ]),
-			E('div', { 'class': 'cbi-value-field' }, [ enabledInput ])
-		]));
 		formRows.push(E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, [ '合并高清/标清同名频道（4K单独列）' ]),
 			E('div', { 'class': 'cbi-value-field' }, [ mergeInput ])
@@ -98,14 +89,16 @@ return view.extend({
 			E('div', { 'class': 'cbi-value-field' }, [ catchupMode ])
 		]));
 
+		var logoImg = null;
 		function refresh() {
 			return Promise.all([ apiGet('/api/status'), apiGet('/api/config') ])
 			.then(function(res) {
 				var s = res[0], c = res[1];
+				if (logoImg) logoImg.style.height = ({unicom:33, telecom:40, mobile:64}[s.operator] || 33) + 'px';
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
 				statusBox.appendChild(E('p', {}, [
-					(s.enabled ? '已启用' : '已停用') + ' · ' +
+					
 					(s.logged_in ? '已登录' : '未登录') +
 					' · 频道 ' + s.channels +
 					' · 组播频道 ' + s.multicast_channels +
@@ -140,7 +133,6 @@ return view.extend({
 				});
 				liveMode.value = c.LIVE_MODE || 'builtin';
 				catchupMode.value = c.CATCHUP_MODE || 'builtin';
-				enabledInput.checked = c.ENABLED !== '0';
 				mergeInput.checked = c.MERGE_CHANNELS !== '0';
 			}).catch(function(e) {
 				statusBox.innerHTML = '';
@@ -155,7 +147,7 @@ return view.extend({
 		function collect() {
 			var body = {};
 			Object.keys(inputs).forEach(function(k) { body[k] = inputs[k].value; });
-			body.ENABLED = enabledInput.checked ? '1' : '0';
+			body.ENABLED = '1';
 			body.MERGE_CHANNELS = mergeInput.checked ? '1' : '0';
 			return body;
 		}
@@ -169,17 +161,21 @@ return view.extend({
 					'target': '_blank',
 					'rel': 'noopener'
 				}, [ '打开 Web 管理页（频道表 / 组播探测 / 日志）' ]),
-				E('img', {
+				(logoImg = E('img', {
 					'src': API + '/operator-logo.png',
 					'alt': '',
-					'style': 'height:33px;margin-left:135px',
+					'style': 'height:33px;margin-left:105px',
 					'error': function(ev) { ev.target.style.display = 'none'; }
-				})
+				}))
 			]),
 			statusBox,
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ _('配置') ])
 			].concat(formRows)),
+			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
+				'项目地址：',
+				E('a', { 'href': 'https://github.com/terryz89/iptv-gateway', 'target': '_blank', 'rel': 'noopener' }, [ 'https://github.com/terryz89/iptv-gateway' ])
+			]),
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-apply',

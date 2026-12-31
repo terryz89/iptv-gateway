@@ -540,7 +540,7 @@ class TestGatewayIntegration(unittest.TestCase):
 
     def test_enabled_checkbox_disables_streams_but_keeps_admin(self):
         _s, admin = self.get("/")
-        self.assertIn('type="checkbox" name="ENABLED"', admin)
+        self.assertNotIn('name="ENABLED"', admin)
         self.assertNotIn("勾选 = 启用；取消勾选 = 停用", admin)
         self.assertTrue(m.cfg_enabled({"ENABLED": "1"}))
         self.assertFalse(m.cfg_enabled({"ENABLED": "0"}))
