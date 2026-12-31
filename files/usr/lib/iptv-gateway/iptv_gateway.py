@@ -77,7 +77,9 @@ DEFAULTS = {
     "CATCHUP_MODE": "builtin",
     "RTP2HTTPD_PORT": "5140",
     "FALLBACK_RTP2HTTPD": "1",
-    "MERGE_CHANNELS": "1",          # merge HD/SD duplicates in playlist,
+    "MERGE_CHANNELS": "1",
+    "SYMBOLIC_PLAY": "0",           # playlist uses /play/<key> URLs
+    "LOGO_BASE": "https://epg.112114.xyz/logo",  # public logo source          # merge HD/SD duplicates in playlist,
                                     # prefer highest resolution, fall back
     # operator endpoints (Beijing Unicom defaults)
     "AUTH_SRV": "http://210.13.0.147:8080",
@@ -553,7 +555,19 @@ def normalize_channels(raw):
             num = int(c.get("userChannelID") or 9999)
         except (TypeError, ValueError):
             num = 9999
+        fcc = ""
+        logo = ""
+        for k, v in c.items():
+            lk = str(k).lower(); sv = str(v or "")
+            if not fcc and "fcc" in lk and _MCAST_RE.search(sv):
+                m = _MCAST_RE.search(sv); fcc = "%s:%s" % (m.group(1), m.group(2))
+            if not logo and any(x in lk for x in ("logo", "icon", "pic")) and sv.startswith("http"):
+                logo = sv
+        if not fcc:
+            m = re.search(r"[?&]fcc=([0-9.]+:\d+)", url)
+            if m: fcc = m.group(1)
         channels.append({
+            "fcc": fcc, "logo": logo,
             "id": cid,
             "name": name,
             "number": num,
@@ -650,6 +664,30 @@ def resolution_rank(name):
 def is_4k(name):
     n = name or ""
     return "4K" in n or "超高清" in n
+
+
+def quality_label(name):
+    n = name or ""
+    if "HDR" in n: return "4K HDR" if is_4k(n) else "HDR"
+    if is_4k(n): return "4K"
+    if "高清" in n: return "HD"
+    if "标清" in n: return "SD"
+    return "HD"
+
+
+def logo_url(cfg, channel):
+    if channel.get("logo"):
+        return channel["logo"]
+    base = (cfg.get("LOGO_BASE") or "").rstrip("/")
+    if not base:
+        return ""
+    name = channel_base_name(channel.get("name", ""))
+    name = epg_name(name)
+    return "%s/%s.png" % (base, urllib.parse.quote(name))
+
+
+def channel_key(channel):
+    return str(channel.get("id") or channel_base_name(channel.get("name", "")))
 
 
 def merge_channels(channels):
@@ -1207,7 +1245,7 @@ class Gateway:
             log("login failed: %s" % ex)
 
     # -- playlist -------------------------------------------------------------
-    def playlist(self, host, token=""):
+    def playlist(self, host, token="", symbolic=None):
         cfg = self.cfg
         port = cfg_int(cfg, "PORT", 7090)
         prefix = token_path_prefix(token)
@@ -1224,26 +1262,37 @@ class Gateway:
                          '?ch=%s&b={utc:YmdHMS}&e={utcend:YmdHMS}"'
                          % (host, port, prefix, primary["id"]))
             display = cands[0]["name"]
+            logo = logo_url(cfg, cands[0])
+            logo_attr = ' tvg-logo="%s"' % logo if logo else ""
             lines.append(
-                '#EXTINF:-1 tvg-id="%s" tvg-name="%s" group-title="%s"%s,%s'
-                % (primary["epg_name"], primary["epg_name"],
-                   primary["group"], catch, display))
+                '#EXTINF:-1 tvg-id="%s" tvg-name="%s"%s quality="%s" group-title="%s"%s,%s'
+                % (primary["epg_name"], primary["epg_name"], logo_attr,
+                   quality_label(display), primary["group"], catch, display))
+            if symbolic is None:
+                symbolic = cfg.get("SYMBOLIC_PLAY") == "1"
+            if symbolic:
+                lines.append("http://%s:%d%s/play/%s" % (
+                    host, port, prefix,
+                    urllib.parse.quote(channel_key(primary), safe="")))
+                continue
             if len(cands) > 1:
                 # merged HD/SD: direct URL of the line chosen from
                 # background probe results (highest resolution that
                 # carries traffic). No probe/redirect at open time.
                 chosen = self.chosen_line(cands)
                 if cfg.get("LIVE_MODE") == "rtp2httpd":
-                    lines.append("http://%s:%d/udp/%s" % (
+                    lines.append("http://%s:%d/udp/%s%s" % (
                         host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
-                        chosen["multicast"]))
+                        chosen["multicast"],
+                        "?fcc=" + chosen["fcc"] if chosen.get("fcc") else ""))
                 else:
                     lines.append("http://%s:%d%s/udp/%s" % (
                         host, port, prefix, chosen["multicast"]))
             elif cfg.get("LIVE_MODE") == "rtp2httpd":
-                lines.append("http://%s:%d/udp/%s" % (
+                lines.append("http://%s:%d/udp/%s%s" % (
                     host, cfg_int(cfg, "RTP2HTTPD_PORT", 5140),
-                    primary["multicast"]))
+                    primary["multicast"],
+                    "?fcc=" + primary["fcc"] if primary.get("fcc") else ""))
             else:
                 lines.append("http://%s:%d%s/udp/%s" % (
                     host, port, prefix, primary["multicast"]))
@@ -1410,10 +1459,66 @@ class Gateway:
                                   saxutils.escape(name)))
             tasks = [(n, cid, d) for n, cid in chans for d in days]
             programmes = 0
+            by_name = {}
             with concurrent.futures.ThreadPoolExecutor(8) as ex:
-                for rows in ex.map(fetch, tasks):
-                    out.extend(rows)
-                    programmes += len(rows)
+                for (n, _cid, _d), rows in zip(tasks, ex.map(fetch, tasks)):
+                    by_name.setdefault(n, []).extend(rows)
+            # EPG fill: channel with no operator programmes (common
+            # for 4K) inherits same-base HD/SD guide; source noted.
+            filled = 0
+            for name in list(by_name):
+                if by_name[name]:
+                    continue
+                base = channel_base_name(name)
+                for other, rows in by_name.items():
+                    if rows and channel_base_name(other) == base and other != name:
+                        by_name[name] = [r.replace(
+                            'channel="%s"' % saxutils.escape(other),
+                            'channel="%s"' % saxutils.escape(name))
+                            for r in rows]
+                        filled += len(by_name[name])
+                        log("epg fill %s <- %s (%d programmes, same-base HD guide)"
+                            % (name, other, len(by_name[name])))
+                        break
+            # Third layer: external pp.xml (PP_EPG_URL) for channels
+            # still empty. Operator EPG stays primary; pp only fills.
+            empty = [n for n, r in by_name.items() if not r]
+            pp_url = self.cfg.get("PP_EPG_URL") or ""
+            if empty and pp_url:
+                try:
+                    req = urllib.request.Request(
+                        pp_url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        raw = r.read()
+                    if pp_url.endswith(".gz"):
+                        import gzip as _gz
+                        raw = _gz.decompress(raw)
+                    pp = raw.decode(errors="replace")
+                    def _norm(x):
+                        return re.sub(r"[-+＋ ]", "", x).upper()
+                    want = {_norm(n): n for n in empty}
+                    got = 0
+                    for m in re.finditer(
+                            r'<programme channel="([^"]+)" start="(\d{14})[^"]*" '
+                            r'stop="(\d{14})[^"]*">\s*<title[^>]*>([^<]*)</title>', pp):
+                        ch, st, et, title = m.groups()
+                        name = want.get(_norm(ch))
+                        if not name or not title:
+                            continue
+                        by_name[name].append(
+                            '<programme start="%s +0800" stop="%s +0800" '
+                            'channel="%s"><title>%s</title></programme>'
+                            % (st, et, saxutils.escape(name),
+                               saxutils.escape(title)))
+                        got += 1
+                    if got:
+                        log("epg pp.xml fill: %d programmes from %s"
+                            % (got, pp_url))
+                except Exception as ex:
+                    log("epg pp.xml fill failed: %s" % ex)
+            for rows in by_name.values():
+                out.extend(rows)
+                programmes += len(rows)
             out.append("</tv>")
             if not programmes:
                 # All schedule fetches failed (e.g. EPG requested right
@@ -2541,7 +2646,7 @@ def make_handler(gateway):
                 if path in ("/playlist.m3u", "/multicast.m3u",
                             "/multicast.json", "/multicast.csv",
                             "/epg.xml", "/tv", "/live") or \
-                        path.startswith(("/udp/", "/rtp/")):
+                        path.startswith(("/udp/", "/rtp/", "/play/")):
                     if not gateway.enabled:
                         return self._send(503, "iptv-gateway is disabled")
                     if not self._stream_authorized(q, path_token_ok):
@@ -2589,7 +2694,10 @@ def make_handler(gateway):
             host = self._host()
             token = self._token_for_urls(q, path_token_ok)
             if path == "/playlist.m3u":
-                return self._send(200, gateway.playlist(host, token),
+                sym = q.get("symbolic", [None])[0]
+                return self._send(200, gateway.playlist(
+                    host, token,
+                    symbolic=None if sym is None else sym == "1"),
                                   "audio/x-mpegurl; charset=utf-8")
             if path == "/multicast.m3u":
                 return self._send(200, gateway.multicast_m3u(host, token),
@@ -2615,6 +2723,9 @@ def make_handler(gateway):
                 return self._relay_multicast(*mcast)
             if path == "/live":
                 return self._relay_live(host, q, token)
+            if path.startswith("/play/"):
+                key = urllib.parse.unquote(path[6:])
+                return self._relay_play(host, key)
             if path == "/tv":
                 return self._relay_catchup(host, q)
             return self._send(404, "not found")
@@ -2635,6 +2746,53 @@ def make_handler(gateway):
                 return
             mcast = parse_multicast(picked["multicast"])
             return self._relay_multicast(*mcast)
+
+        def _relay_play(self, host, key):
+            # Symbolic play + in-play failover: candidates in
+            # resolution order; if a line yields no data within 4s
+            # (or stalls 8s mid-stream) switch to next candidate.
+            # Boundary: switching happens at relay layer, player
+            # sees one continuous HTTP stream (TS discontinuity
+            # possible); rtp2httpd direct mode cannot fail over.
+            cands = None
+            for primary, cs in merge_channels(gateway.channels()):
+                if key in (channel_key(primary),) or any(
+                        key == channel_key(c) for c in cs):
+                    cands = cs; break
+            if not cands:
+                return self._send(404, "unknown channel")
+            sent = False
+            for c in cands:
+                mcast = parse_multicast(c["multicast"])
+                if not mcast:
+                    continue
+                group, client_q = gateway.hub.subscribe(*mcast)
+                try:
+                    try:
+                        first = client_q.get(timeout=4)
+                    except queue.Empty:
+                        log("play failover: %s no data, next line" % c["name"])
+                        continue
+                    if not sent:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/MP2T")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        sent = True
+                    self.wfile.write(first)
+                    while True:
+                        try:
+                            chunk = client_q.get(timeout=8)
+                        except queue.Empty:
+                            log("play failover: %s stalled, next line" % c["name"])
+                            break
+                        self.wfile.write(chunk)
+                    if c is cands[-1]:
+                        return
+                finally:
+                    group.unsubscribe(client_q)
+            if not sent:
+                return self._send(502, "no line carries data")
 
         def _relay_multicast(self, addr, port):
             group, client_q = gateway.hub.subscribe(addr, port)
@@ -2802,7 +2960,7 @@ def make_handler(gateway):
                     value = str(body[key]).strip()
                     if key in ("PASS", "ADMIN_PASS") and value == "":
                         continue          # empty = keep existing
-                    if key in ("ENABLED", "MERGE_CHANNELS"):
+                    if key in ("ENABLED", "MERGE_CHANNELS", "SYMBOLIC_PLAY"):
                         value = "1" if value.lower() in (
                             "1", "true", "yes", "on") else "0"
                     cfg[key] = value
@@ -2884,6 +3042,7 @@ a{color:#1450a0}
 
 <div class="card"><h2>设置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
 <p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（4K 单独列；优先高清，不通自动降级）</label></p>
+<p><label class="checklabel"><input type="checkbox" name="SYMBOLIC_PLAY" value="1">符号播放地址 /play/（隐藏组播地址，播放中无数据自动切源）</label></p>
 <div class="row">
 <div><label>直播模式（builtin=内置组播转单播 / rtp2httpd=借道，带 FCC 快换台）</label>
 <select name="LIVE_MODE"><option value="builtin">builtin 内置</option>
@@ -2963,7 +3122,7 @@ async function loadStatus(){
 }
 async function loadCfg(){const c=await jget('/api/config');
  const f=$('cfgform');for(const k in c){if(f.elements[k])f.elements[k].value=c[k]||''}
- f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';
+ f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';f.elements.SYMBOLIC_PLAY.checked=c.SYMBOLIC_PLAY==='1';
  const base=location.protocol+'//'+location.hostname+':'+(c.PORT||7090);
  $('exturl').textContent=c.TOKEN?base+'/t/'+encodeURIComponent(c.TOKEN)+'/playlist.m3u':'未设置令牌';}
 function cfgBody(){const f=$('cfgform'),b={};
