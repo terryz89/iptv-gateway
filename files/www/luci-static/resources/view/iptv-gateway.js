@@ -165,13 +165,37 @@ return view.extend({
 		var switchBox = E('div', { 'class': 'iptv-switchbox' }, [
 			E('div', { 'class': 'iptv-switch-grid' }, checkRows)
 		]);
+		var logExportRow = E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, [ '日志导出' ]),
+			E('div', { 'class': 'cbi-value-field' }, [
+				E('button', {
+					'class': 'btn cbi-button',
+					'click': function() {
+						fetch(API + '/api/logs/export').then(function(r) {
+							if (!r.ok) throw new Error('HTTP ' + r.status);
+							return r.blob();
+						}).then(function(b) {
+							var a = document.createElement('a');
+							a.href = URL.createObjectURL(b);
+							a.download = 'iptv-gateway-logs.txt';
+							document.body.appendChild(a);
+							a.click();
+							a.remove();
+							setTimeout(function() { URL.revokeObjectURL(a.href); }, 5000);
+						}).catch(function(e) {
+							ui.addNotification(null, E('p', '日志导出失败：' + e.message), 'error');
+						});
+					}
+				}, [ '导出日志' ])
+			])
+		]);
 		function fillSettings(c) {
 			SETTING_FIELDS.forEach(function(f) {
 				var input = settingInputs[f.key];
 				if (settingDirty[f.key] || document.activeElement === input) return;
 				var v = c[f.key];
 				if (f.type === 'checkbox') {
-					input.checked = String(v == null ? '1' : v) !== '0';
+					input.checked = String(v == null ? (f.key === 'SYMBOLIC_PLAY' ? '0' : '1') : v) !== '0';
 				} else if (f.kb) {
 					input.value = String(Math.round((parseFloat(v) || 0) / 1024));
 				} else {
@@ -195,7 +219,7 @@ return view.extend({
 			var base = 'http://' + location.hostname + ':' + port;
 			var lan = document.getElementById('iptv-lan-sub');
 			var ext = document.getElementById('iptv-ext-sub');
-			if (lan) lan.textContent = '家里订阅：' + base +
+			if (lan) lan.textContent = '内网订阅：' + base +
 				'/playlist.m3u' + ' · 节目单：' + base + '/epg.xml';
 			if (ext) ext.textContent =
 				'公网订阅（把主机名换成 DDNS 域名）：' + (lastCfg.TOKEN_MODE === 'content'
@@ -321,7 +345,7 @@ return view.extend({
 					.concat(formRows.slice(0, 5)).concat(ifaceRows).concat(formRows.slice(5))),
 				E('div', { 'class': 'cbi-section iptv-col' }, [
 					E('h3', {}, [ _('软件设置') ])
-				].concat([ switchBox ]).concat(otherRows))
+				].concat([ switchBox ]).concat(otherRows).concat([ logExportRow ]))
 			]),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
 				'项目地址：',

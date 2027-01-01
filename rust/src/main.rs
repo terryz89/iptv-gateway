@@ -11,6 +11,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "1.4.3";
+const PROBE_CACHE_SECS: u64 = 4*60*60; // 探测结果缓存 4 小时（全量探测与合并选线共用）
 type Cfg = HashMap<String, String>;
 
 fn defaults() -> Vec<(&'static str, &'static str)> {
@@ -19,7 +20,7 @@ fn defaults() -> Vec<(&'static str, &'static str)> {
         ("UPSTREAM_IFACE","eth0"),("MULTICAST_IFACE",""),("MCAST_IFACE",""),("FCC_IFACE",""),("RTSP_IFACE",""),("LISTEN","0.0.0.0"),("PORT","7090"),
         ("TOKEN",""),("ADMIN_USER","admin"),("ADMIN_PASS",""),("LAN_EXEMPT","1"),
         ("LIVE_MODE","builtin"),("CATCHUP_MODE","builtin"),("RTP2HTTPD_PORT","5140"),
-        ("FALLBACK_RTP2HTTPD","1"),("MERGE_CHANNELS","1"),("SYMBOLIC_PLAY","1"),("TOKEN_MODE","content"),
+        ("FALLBACK_RTP2HTTPD","1"),("MERGE_CHANNELS","1"),("SYMBOLIC_PLAY","0"),("TOKEN_MODE","content"),
         // rtp2httpd-style relay tuning (builtin relay only; rtp2httpd mode keeps its own)
         ("MAX_CLIENTS","10"),("WORKERS","2"),("UDP_RCVBUF_SIZE","4194304"),
         ("BUFFER_POOL_MAX_SIZE","8388608"),("ZEROCOPY","1"),("MCAST_REJOIN_INTERVAL","0"),
@@ -71,7 +72,7 @@ fn save_config(cfg: &Cfg) {
 // Symbolic play switch, independent of TOKEN_MODE. Explicit
 // ?symbolic=1/0 per request wins over the saved setting.
 fn symbolic_enabled(cfg:&Cfg,explicit:Option<bool>)->bool{
-    explicit.unwrap_or_else(||cfg.get("SYMBOLIC_PLAY").map(|v|v=="1").unwrap_or(true))
+    explicit.unwrap_or_else(||cfg.get("SYMBOLIC_PLAY").map(|v|v=="1").unwrap_or(false))
 }
 fn cfg_int(cfg:&Cfg,k:&str,d:i64)->i64{ cfg.get(k).and_then(|v|v.parse().ok()).unwrap_or(d) }
 // Per-traffic upstream interface: empty = follow UPSTREAM_IFACE.
@@ -108,13 +109,68 @@ fn log_at(level:u8,msg:&str){
 fn log_error(msg:&str){ log_at(0,msg); }
 fn log_warn(msg:&str){ log_at(1,msg); }
 fn log_debug(msg:&str){ log_at(3,msg); }
+// Logs persist locally for 7 days: DATA_DIR/logs/iptv-gateway-YYYY-MM-DD.log,
+// one file per day, older than 7 days (incl. today) pruned on startup and
+// on day rollover. Restart reloads the tail so the Web page still shows it.
+const LOG_RETAIN_DAYS: i64 = 7;
+static LOG_DIR: Mutex<Option<String>> = Mutex::new(None);
+static LOG_PRUNED_DAY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+fn days_from_civil(y:i64,m:i64,d:i64)->i64{ // Howard Hinnant algorithm
+    let y=if m<=2{y-1}else{y}; let era=if y>=0{y}else{y-399}/400;
+    let yoe=y-era*400; let mp=(m+9)%12; let doy=(153*mp+2)/5+d-1;
+    era*146097+yoe*365+yoe/4-yoe/100+doy-719468
+}
+fn log_file_day(name:&str)->Option<i64>{
+    let s=name.strip_prefix("iptv-gateway-")?.strip_suffix(".log")?;
+    let p:Vec<&str>=s.split('-').collect(); if p.len()!=3{return None;}
+    Some(days_from_civil(p[0].parse().ok()?,p[1].parse().ok()?,p[2].parse().ok()?))
+}
+fn prune_logs(dir:&str,today:i64){
+    if let Ok(rd)=std::fs::read_dir(dir){ for e in rd.flatten(){
+        if let Some(day)=log_file_day(&e.file_name().to_string_lossy()){
+            if today-day>=LOG_RETAIN_DAYS{ let _=std::fs::remove_file(e.path()); } } } }
+}
+fn init_log_file(cfg:&Cfg){
+    // musl localtime ignores /etc/TZ unless TZ env is set (procd does not
+    // set it): without this log times/dates are UTC, 8h behind Beijing.
+    if std::env::var_os("TZ").is_none(){
+        if let Ok(tz)=std::fs::read_to_string("/etc/TZ"){
+            let tz=tz.trim(); if !tz.is_empty(){ std::env::set_var("TZ",tz); unsafe{ libc::tzset(); } } }
+    }
+    let base=cfg.get("DATA_DIR").cloned().unwrap_or_else(||"/var/lib/iptv-gateway".into());
+    let dir=format!("{}/logs",base);
+    if std::fs::create_dir_all(&dir).is_err(){ return; }
+    let t=now_s() as i64; let mut tm:libc::tm=unsafe{std::mem::zeroed()};
+    unsafe{ libc::localtime_r(&t,&mut tm); }
+    let today=days_from_civil(tm.tm_year as i64+1900,tm.tm_mon as i64+1,tm.tm_mday as i64);
+    prune_logs(&dir,today);
+    LOG_PRUNED_DAY.store(today,Ordering::Relaxed);
+    // reload tail (last 1000 lines across retained files) for Web display
+    let mut names:Vec<String>=std::fs::read_dir(&dir).map(|rd|rd.flatten()
+        .map(|e|e.file_name().to_string_lossy().into_owned())
+        .filter(|n|log_file_day(n).is_some()).collect()).unwrap_or_default();
+    names.sort();
+    let mut rows:Vec<String>=Vec::new();
+    for n in &names{ if let Ok(s)=std::fs::read_to_string(format!("{}/{}",dir,n)){
+        rows.extend(s.lines().map(|l|l.to_string())); } }
+    let n=rows.len(); if n>1000{ rows.drain(..n-1000); }
+    if let Ok(mut g)=LOGS.lock(){ *g=rows; }
+    if let Ok(mut g)=LOG_DIR.lock(){ *g=Some(dir); }
+}
 fn log(msg: &str) {
-    // local time HH:MM:SS via libc
     let t = now_s() as i64;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm); }
-    let line = format!("{:02}:{:02}:{:02} {}", tm.tm_hour, tm.tm_min, tm.tm_sec, msg);
-    if let Ok(mut g) = LOGS.lock() { g.push(line.clone()); let n=g.len(); if n>200 { g.drain(..n-200); } }
+    let date=format!("{:04}-{:02}-{:02}",tm.tm_year+1900,tm.tm_mon+1,tm.tm_mday);
+    let line = format!("{} {:02}:{:02}:{:02} {}", date, tm.tm_hour, tm.tm_min, tm.tm_sec, msg);
+    if let Ok(mut g) = LOGS.lock() { g.push(line.clone()); let n=g.len(); if n>1000 { g.drain(..n-1000); } }
+    if let Ok(g)=LOG_DIR.lock(){ if let Some(dir)=g.as_ref(){
+        let today=days_from_civil(tm.tm_year as i64+1900,tm.tm_mon as i64+1,tm.tm_mday as i64);
+        if LOG_PRUNED_DAY.swap(today,Ordering::Relaxed)!=today{ prune_logs(dir,today); }
+        if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true)
+            .open(format!("{}/iptv-gateway-{}.log",dir,date)){
+            let _=writeln!(f,"{}",line); }
+    } }
     eprintln!("{}", line);
 }
 
@@ -191,6 +247,63 @@ fn register_client(client:&str,service:&str,state:&str)->(Arc<ClientStat>,Client
     RELAY_CLIENTS.lock().unwrap().push(stat.clone());
     let guard=ClientGuard(stat.clone());
     (stat,guard)
+}
+// Connection service label: channel name on first line, network
+// address below it (Web page renders the two lines separately).
+fn service_label(name:&str,multicast:&str)->String{
+    let m=multicast.trim().trim_start_matches('@');
+    if name.is_empty(){ format!("udp://{}",m) }
+    else if m.is_empty(){ name.to_string() }
+    else{ format!("{}\nudp://{}",name,m) }
+}
+// Device name/icon via IconHub: client IP -> MAC (/proc/net/arp,
+// DHCP leases) -> name (/etc/iconhub/meta.json) + icon
+// (/etc/iconhub/icons/<MAC>.webp). Unknown device: name empty,
+// page shows IP only. Cached 60s (status page polls).
+fn norm_mac(s:&str)->String{
+    let m:String=s.chars().filter(|c|c.is_ascii_hexdigit()).collect::<String>().to_uppercase();
+    if m.len()==12&&m!="000000000000"&&m!="FFFFFFFFFFFF"{m}else{String::new()}
+}
+fn parse_ip_mac(arp:&str,leases:&str)->HashMap<String,String>{
+    let mut out=HashMap::new();
+    for line in leases.lines(){
+        let f:Vec<&str>=line.split_whitespace().collect();
+        if f.len()>=3{ let m=norm_mac(f[1]); if !m.is_empty(){out.insert(f[2].into(),m);} }
+    }
+    for line in arp.lines().skip(1){
+        let f:Vec<&str>=line.split_whitespace().collect();
+        if f.len()>=4{ let m=norm_mac(f[3]); if !m.is_empty(){out.insert(f[0].into(),m);} }
+    }
+    out
+}
+static DEVICE_CACHE: Mutex<Option<(Instant,HashMap<String,String>,HashMap<String,String>)>> = Mutex::new(None);
+fn device_info(ip:&str)->(String,String){
+    let ip=ip.split(':').next().unwrap_or(ip);
+    let mut cache=DEVICE_CACHE.lock().unwrap();
+    if cache.as_ref().map(|c|c.0.elapsed()>Duration::from_secs(60)).unwrap_or(true){
+        let arp=std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+        let leases=std::fs::read_to_string("/tmp/dhcp.leases").unwrap_or_default();
+        let mut names:HashMap<String,String>=HashMap::new();
+        for line in leases.lines(){
+            let f:Vec<&str>=line.split_whitespace().collect();
+            if f.len()>=4&&f[3]!="*"{ let m=norm_mac(f[1]); if !m.is_empty(){names.insert(m,f[3].into());} }
+        }
+        names.extend(std::fs::read_to_string("/etc/iconhub/meta.json").ok()
+            .and_then(|s|serde_json::from_str::<HashMap<String,String>>(&s).ok())
+            .unwrap_or_default().into_iter().map(|(k,v)|(norm_mac(&k),v)).filter(|(k,_)|!k.is_empty()));
+        *cache=Some((Instant::now(),parse_ip_mac(&arp,&leases),names));
+    }
+    let (_,ip_mac,names)=cache.as_ref().unwrap();
+    let mac=ip_mac.get(ip).cloned().unwrap_or_default();
+    let name=names.get(&mac).cloned().unwrap_or_default();
+    (name,mac)
+}
+fn device_icon_path(mac:&str)->Option<std::path::PathBuf>{
+    let m=norm_mac(mac); if m.is_empty(){return None;}
+    for ext in ["webp","png","jpg","jpeg"]{
+        let p=std::path::PathBuf::from(format!("/etc/iconhub/icons/{}.{}",m,ext));
+        if p.is_file(){return Some(p);}
+    } None
 }
 fn stat_sent(stat:&ClientStat,n:u64){
     stat.bytes.fetch_add(n,Ordering::Relaxed);
@@ -477,12 +590,81 @@ fn quality_label(name:&str)->&'static str{
     if name.contains("标清"){return "SD";}
     "HD"
 }
-fn logo_url(cfg:&Cfg,c:&Channel)->String{
-    if !c.logo.is_empty(){return c.logo.clone();}
+fn logo_name(c:&Channel)->String{ epg_name(&channel_base_name(&c.name)) }
+// Logo policy: local first. Playlist always points at the gateway
+// /logo/<name>.png; the handler serves DATA_DIR/logos/<name>.png when
+// present, otherwise fetches LOGO_BASE (external) once, caches it
+// locally, and serves the cached copy from then on.
+fn logo_url(host:&str,port:i64,prefix:&str,c:&Channel)->String{
+    let name=logo_name(c);
+    if name.is_empty(){return String::new();}
+    format!("http://{}:{}{}/logo/{}.png",host,port,prefix,pct_encode(&name))
+}
+fn valid_logo_name(name:&str)->bool{
+    !name.is_empty()&&name.len()<=100&&!name.contains('/')&&!name.contains('\\')
+        &&!name.contains("..")&&!name.chars().any(|c|c.is_control())
+}
+static LOGO_FETCHING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+fn serve_logo(gw:&Arc<Gateway>,stream:&mut TcpStream,cfg:&Cfg,path:&str,cors:&str){
+    let raw=pct_decode(path.strip_prefix("/logo/").unwrap_or(""));
+    let name=raw.strip_suffix(".png").unwrap_or(&raw).to_string();
+    if !valid_logo_name(&name){ return send_text(stream,400,"bad logo name",cors); }
+    let dir=format!("{}/logos",cfg.get("DATA_DIR").cloned().unwrap_or_else(||"/var/lib/iptv-gateway".into()));
+    let file=format!("{}/{}.png",dir,name);
+    let miss=format!("{}/{}.miss",dir,name);
+    let cache_hdr=[("Cache-Control","public, max-age=604800")];
+    let serve_local=|stream:&mut TcpStream|->bool{
+        match std::fs::read(&file){ Ok(b) if !b.is_empty()=>{ send(stream,200,&b,"image/png",&cache_hdr,cors); true } _=>false }
+    };
+    if serve_local(stream){return;}
+    // negative cache: external had no such logo within the last day
+    if let Ok(m)=std::fs::metadata(&miss){
+        if let Ok(t)=m.modified(){ if t.elapsed().map(|d|d<Duration::from_secs(86400)).unwrap_or(false){
+            return send_text(stream,404,"logo not found",cors); } }
+    }
     let base=cfg.get("LOGO_BASE").cloned().unwrap_or_default();
     let base=base.trim_end_matches('/');
-    if base.is_empty(){return String::new();}
-    format!("{}/{}.png",base,pct_encode(&epg_name(&channel_base_name(&c.name))))
+    if base.is_empty(){ return send_text(stream,404,"logo not found",cors); }
+    let url=format!("{}/{}.png",base,pct_encode(&name));
+    // single-flight per logo: concurrent first requests wait for the
+    // one fetch instead of stampeding the external site
+    {
+        let mut g=LOGO_FETCHING.lock().unwrap();
+        let set=g.get_or_insert_with(HashSet::new);
+        if set.contains(&name){
+            drop(g);
+            for _ in 0..100{ std::thread::sleep(Duration::from_millis(100)); if serve_local(stream){return;} }
+            return send(stream,302,b"","text/plain",&[("Location",&url)],cors);
+        }
+        set.insert(name.clone());
+    }
+    let fetched=(||->Result<Vec<u8>,String>{
+        let resp=ureq::get(&url).set("User-Agent","Mozilla/5.0").timeout(Duration::from_secs(10))
+            .call().map_err(|e|e.to_string())?;
+        let mut raw=Vec::new();
+        resp.into_reader().take(2*1024*1024).read_to_end(&mut raw).map_err(|e|e.to_string())?;
+        if raw.len()<8||raw[..4]!=[0x89,b'P',b'N',b'G']{ return Err("not a png".into()); }
+        Ok(raw)
+    })();
+    if let Ok(mut g)=LOGO_FETCHING.lock(){ if let Some(set)=g.as_mut(){ set.remove(&name); } }
+    match fetched{
+        Ok(bytes)=>{
+            let _=std::fs::create_dir_all(&dir);
+            let tmp=format!("{}.tmp{}",file,std::process::id());
+            if std::fs::write(&tmp,&bytes).is_ok(){ let _=std::fs::rename(&tmp,&file); }
+            let _=std::fs::remove_file(&miss);
+            log(&format!("logo cached from external: {}",name));
+            send(stream,200,&bytes,"image/png",&cache_hdr,cors);
+        }
+        Err(e)=>{
+            log(&format!("logo fetch failed {}: {}",name,e));
+            let _=std::fs::create_dir_all(&dir);
+            let _=std::fs::write(&miss,b"");
+            // external supplement: let the player try the source directly
+            send(stream,302,b"","text/plain",&[("Location",&url)],cors);
+        }
+    }
+    let _=gw;
 }
 fn channel_key(c:&Channel)->String{ if !c.id.is_empty(){c.id.clone()}else{channel_base_name(&c.name)} }
 fn merge_channels(channels:&[Channel])->Vec<(Channel,Vec<Channel>)>{
@@ -803,17 +985,35 @@ impl Ring{
 }
 struct Group{
     addr:String,port:u16,ring:Mutex<Ring>,notify:Condvar,clients:AtomicUsize,
-    packets:AtomicU64,bytes:AtomicU64,dropped:AtomicU64,started:Instant,last_client:Mutex<Instant>,stop:AtomicBool,alive:AtomicBool,sample:Mutex<(Instant,u64)>,
+    // cursor id -> absolute position, for real ring lag (pool usage):
+    // received-but-not-yet-sent bytes for the slowest viewer
+    positions:Mutex<HashMap<u64,u64>>,
+    packets:AtomicU64,bytes:AtomicU64,dropped:AtomicU64,started:Instant,last_client:Mutex<Instant>,stop:AtomicBool,alive:AtomicBool,ever_client:AtomicBool,sample:Mutex<(Instant,u64)>,
 }
 impl Group{
     fn idle(&self)->bool{
-        self.clients.load(Ordering::SeqCst)==0&&self.last_client.lock().unwrap().elapsed()>Duration::from_secs(20)
+        // rtp2httpd policy: no viewers -> leave the multicast group
+        // immediately, no idle retention (frees the operator group
+        // allowance at once). ever_client guards the brief window
+        // between group creation and the first cursor registering.
+        // The ring itself is kept for switch-back reuse (LRU 3).
+        self.ever_client.load(Ordering::SeqCst)&&self.clients.load(Ordering::SeqCst)==0
     }
 }
 enum Batch{ Copy(Vec<u8>), File{ fd:i32, segs:Vec<(i64,usize)> } }
-struct Cursor{ group:Arc<Group>, pos:u64, stat:Option<Arc<ClientStat>> }
+static NEXT_CURSOR_ID: AtomicU64 = AtomicU64::new(1);
+struct Cursor{ group:Arc<Group>, pos:u64, stat:Option<Arc<ClientStat>>, id:u64 }
+impl Cursor{
+    fn new(group:Arc<Group>,pos:u64)->Cursor{
+        let id=NEXT_CURSOR_ID.fetch_add(1,Ordering::SeqCst);
+        group.positions.lock().unwrap().insert(id,pos);
+        Cursor{group,pos,stat:None,id}
+    }
+    fn sync_pos(&self){ self.group.positions.lock().unwrap().insert(self.id,self.pos); }
+}
 impl Drop for Cursor{
     fn drop(&mut self){
+        self.group.positions.lock().unwrap().remove(&self.id);
         self.group.clients.fetch_sub(1,Ordering::SeqCst);
         *self.group.last_client.lock().unwrap()=Instant::now();
         self.group.notify.notify_all();
@@ -888,12 +1088,15 @@ impl Cursor{
                 let segs=ring.segments(self.pos,65536);
                 let n:usize=segs.iter().map(|s|s.1).sum();
                 self.pos+=n as u64;
+                self.sync_pos();
                 return Ok(Some(Batch::File{fd,segs}));
             }
         }
         let mut out=Vec::with_capacity(65536);
         let n=ring.read(self.pos,65536,&mut out);
         self.pos+=n;
+        drop(ring);
+        self.sync_pos();
         Ok(Some(Batch::Copy(out)))
     }
 }
@@ -910,31 +1113,59 @@ impl Hub{
         // 8MB wraps in ~3.5s at 19Mbps, ~7.6s at 8.8Mbps.
         if self.pool_max>0{ (self.pool_max as usize).clamp(8*1024*1024,16*1024*1024) } else { 8*1024*1024 }
     }
-    fn subscribe(&self,addr:&str,port:u16)->std::io::Result<Cursor>{
-        let key=(addr.to_string(),port);
+    // Ring LRU: a group with no viewers leaves immediately
+    // (rtp2httpd policy); only the
+    // 3 most recently used stopped groups keep their 8MB ring for
+    // switch-back reuse, older ones are dropped from the map so the
+    // ring (tmpfs mmap) is freed instead of leaking per watched channel.
+    fn prune_idle(&self){
         let mut groups=self.groups.lock().unwrap();
-        // Warm-retention cap: keep at most 3 idle groups (precache for
-        // switch-back); stop the oldest idle beyond that so retained
-        // groups cannot exhaust the operator multicast allowance.
-        {
-            let mut idle:Vec<Arc<Group>>=groups.values()
-                .filter(|g|g.alive.load(Ordering::SeqCst)&&g.clients.load(Ordering::SeqCst)==0)
-                .cloned().collect();
-            if idle.len()>3{
-                idle.sort_by_key(|g|*g.last_client.lock().unwrap());
-                for g in &idle[..idle.len()-3]{ g.stop.store(true,Ordering::SeqCst); }
+        for g in groups.values()
+            .filter(|g|g.alive.load(Ordering::SeqCst)&&g.idle()){
+            g.stop.store(true,Ordering::SeqCst);
+        }
+        let mut stopped:Vec<((String,u16),Instant)>=groups.iter()
+            .filter(|(_,g)|!g.alive.load(Ordering::SeqCst)&&g.clients.load(Ordering::SeqCst)==0)
+            .map(|(k,g)|(k.clone(),*g.last_client.lock().unwrap())).collect();
+        if stopped.len()>3{
+            stopped.sort_by_key(|x|x.1);
+            for (k,_) in &stopped[..stopped.len()-3]{
+                if let Some(g)=groups.remove(k){
+                    log_debug(&format!("ring LRU evict {}:{} (free {}KB ring)",g.addr,g.port,g.ring.lock().unwrap().cap()/1024));
+                }
             }
         }
+    }
+    fn subscribe(&self,addr:&str,port:u16)->std::io::Result<Cursor>{
+        let key=(addr.to_string(),port);
+        self.prune_idle();
+        let mut groups=self.groups.lock().unwrap();
         let need=match groups.get(&key){ None=>true, Some(g)=>g.stop.load(Ordering::SeqCst)||!g.alive.load(Ordering::SeqCst) };
         if need{
             let sock=join_multicast(addr,port,&self.iface,self.rcvbuf)?;
-            let g=Arc::new(Group{addr:addr.into(),port,
-                ring:Mutex::new(Ring::new(self.ring_cap())),
-                notify:Condvar::new(),clients:AtomicUsize::new(0),
-                packets:AtomicU64::new(0),bytes:AtomicU64::new(0),dropped:AtomicU64::new(0),
-                started:Instant::now(),last_client:Mutex::new(Instant::now()),
-                stop:AtomicBool::new(false),alive:AtomicBool::new(true),sample:Mutex::new((Instant::now(),0))});
-            groups.insert(key.clone(),g.clone());
+            // Revive a retained stopped group reusing its ring instead
+            // of allocating a fresh 8MB one.
+            let g=match groups.get(&key){
+                // Only revive once the old receiver has fully exited;
+                // a still-exiting receiver keeps its stop flag and
+                // dies on its own, replaced by a fresh group.
+                Some(old) if !old.alive.load(Ordering::SeqCst)=>{
+                    old.ever_client.store(false,Ordering::SeqCst);
+                    old.stop.store(false,Ordering::SeqCst);
+                    old.alive.store(true,Ordering::SeqCst);
+                    old.clone()
+                }
+                _=>{
+                    let g=Arc::new(Group{addr:addr.into(),port,
+                        ring:Mutex::new(Ring::new(self.ring_cap())),
+                        notify:Condvar::new(),clients:AtomicUsize::new(0),positions:Mutex::new(HashMap::new()),
+                        packets:AtomicU64::new(0),bytes:AtomicU64::new(0),dropped:AtomicU64::new(0),
+                        started:Instant::now(),last_client:Mutex::new(Instant::now()),
+                        stop:AtomicBool::new(false),alive:AtomicBool::new(true),ever_client:AtomicBool::new(false),sample:Mutex::new((Instant::now(),0))});
+                    groups.insert(key.clone(),g.clone());
+                    g
+                }
+            };
             log(&format!("multicast join {}:{} via {} (fcc via {}, ring {}KB)",addr,port,if self.iface.is_empty(){"default"}else{&self.iface},self.fcc_iface,self.ring_cap()/1024));
             let gg=g.clone();
             let (rejoin_s,rejoin_iface)=(self.rejoin_s,self.iface.clone());
@@ -986,6 +1217,7 @@ impl Hub{
         }
         let g=groups.get(&key).unwrap().clone();
         g.clients.fetch_add(1,Ordering::SeqCst);
+        g.ever_client.store(true,Ordering::SeqCst);
         *g.last_client.lock().unwrap()=Instant::now();
         // precache: start behind the live edge (up to half the ring) when
         // data is fresh; if the source has gone quiet, start at the edge
@@ -1002,7 +1234,7 @@ impl Hub{
                 ring.head.saturating_sub((cap/4).min(2*1024*1024).min(ring.head))
             }else{ ring.head }
         };
-        Ok(Cursor{group:g,pos,stat:None})
+        Ok(Cursor::new(g,pos))
     }
     fn stop_idle(&self){
         // Free operator group allowance before a probe run: warm idle
@@ -1012,14 +1244,24 @@ impl Hub{
         }
     }
     // Per-group receiver rows + aggregate ring usage for the status card.
-    fn relay_groups(&self)->(Vec<Value>,u64,u64,f64,u64){
-        let groups:Vec<Arc<Group>>=self.groups.lock().unwrap().values()
-            .filter(|g|g.alive.load(Ordering::SeqCst)).cloned().collect();
+    fn relay_groups(&self,names:&std::collections::HashMap<String,String>,order:&[String])->(Vec<Value>,u64,u64,f64,u64){
+        // Worker rows aligned with connection rows: same order as the
+        // clients' service addresses (HashMap order is random), and
+        // labelled with channel name + udp address like the service
+        // column, so the two sections visibly match.
+        let mut groups:Vec<Arc<Group>>=self.groups.lock().unwrap().values()
+            .filter(|g|g.alive.load(Ordering::SeqCst)&&g.clients.load(Ordering::SeqCst)>0).cloned().collect();
+        groups.sort_by_key(|g|order.iter().position(|a|a==&format!("{}:{}",g.addr,g.port)).unwrap_or(usize::MAX));
         let (mut used_kb,mut total_kb,mut bw,mut recv_bytes)=(0u64,0u64,0f64,0u64);
         let mut rows=Vec::new();
         for (i,g) in groups.iter().enumerate(){
+            // Pool usage is the real lag: bytes received but not yet
+            // sent to the slowest viewer (head - min cursor), capped
+            // at ring size. head.min(cap) pinned at 100% once the
+            // ring had wrapped once -- the ring is circular, not full.
             let (head,cap)={ let ring=g.ring.lock().unwrap(); (ring.head,ring.cap()) };
-            let used=head.min(cap);
+            let slowest=g.positions.lock().unwrap().values().min().copied();
+            let used=slowest.map(|pos|head.saturating_sub(pos).min(cap)).unwrap_or(0);
             used_kb+=used/1024; total_kb+=cap/1024;
             let bytes=g.bytes.load(Ordering::Relaxed); recv_bytes+=bytes;
             let rate={
@@ -1031,8 +1273,11 @@ impl Hub{
                 r
             };
             bw+=rate;
+            let mc=format!("{}:{}",g.addr,g.port);
+            let ch=names.get(&mc).cloned().unwrap_or_default();
+            let svc=service_label(&ch,&mc);
             rows.push(json!({
-                "label":format!("#{} 组播接收 {}:{}（PID {}）",i,g.addr,g.port,std::process::id()),"name":format!("Worker #{}",i),"sub":format!("组播接收 {}:{} · PID {}",g.addr,g.port,std::process::id()),"droppedBytes":g.dropped.load(Ordering::Relaxed),
+                "label":format!("#{} 组播接收 {}（PID {}）",i,svc.replace('\n'," "),std::process::id()),"name":format!("Worker #{}",i),"sub":format!("组播接收 {} · PID {}",svc.replace('\n'," "),std::process::id()),"serviceUrl":svc,"droppedBytes":g.dropped.load(Ordering::Relaxed),
                 "activeClients":g.clients.load(Ordering::SeqCst),
                 "currentBandwidth":rate,"totalBytes":bytes,
                 "poolUsedKb":used/1024,"poolTotalKb":cap/1024,
@@ -1075,7 +1320,7 @@ fn probe_multicast_rcv(addr:&str,port:u16,iface:&str,seconds:f64,early_ok:u64,rc
 }
 
 // ---- RTSP relay ----
-struct Rtsp{ sock:TcpStream, buf:Vec<u8>, cseq:u32, session:String, url:String, opened:bool }
+struct Rtsp{ sock:TcpStream, buf:Vec<u8>, pos:usize, cseq:u32, session:String, url:String, opened:bool }
 fn url_join(base:&str,rel:&str)->String{
     if rel.starts_with("rtsp://")||rel.starts_with("http"){return rel.into();}
     if let Some(i)=base.rfind('/'){ return format!("{}{}",&base[..i+1],rel); }
@@ -1105,7 +1350,7 @@ impl Rtsp{
         let authority=rest.split('/').next().unwrap_or("");
         let (host,port)=match authority.rsplit_once(':'){Some((h,p))=>(h.to_string(),p.parse().unwrap_or(554)),None=>(authority.into(),554)};
         let sock=connect_bound_force(&host,port,Duration::from_secs(15),iface,true).map_err(|e|e.to_string())?;
-        Ok(Rtsp{sock,buf:Vec::new(),cseq:0,session:String::new(),url:url.into(),opened:false})
+        Ok(Rtsp{sock,buf:Vec::with_capacity(131072),pos:0,cseq:0,session:String::new(),url:url.into(),opened:false})
     }
     fn send(&mut self,method:&str,url:&str,extra:&[(&str,&str)])->Result<(),String>{
         self.cseq+=1;
@@ -1115,30 +1360,42 @@ impl Rtsp{
         s.push_str("\r\n");
         self.sock.write_all(s.as_bytes()).map_err(|e|e.to_string())
     }
+    // Offset cursor over a reused buffer: no Vec::drain/insert(0)
+    // memmoves per packet; compact only when the consumed prefix is
+    // large and the tail is small.
+    fn avail(&self)->usize{ self.buf.len()-self.pos }
+    fn compact(&mut self){
+        if self.pos==self.buf.len(){ self.buf.clear(); self.pos=0; }
+        else if self.pos>=65536{ self.buf.drain(..self.pos); self.pos=0; }
+    }
+    fn fill_some(&mut self)->Result<usize,String>{
+        self.compact();
+        let mut chunk=[0u8;65536];
+        let r=self.sock.read(&mut chunk).map_err(|e|e.to_string())?;
+        if r==0{return Err("RTSP connection closed".into());}
+        self.buf.extend_from_slice(&chunk[..r]);
+        Ok(r)
+    }
     fn read_exact(&mut self,n:usize)->Result<Vec<u8>,String>{
-        while self.buf.len()<n{
-            let mut chunk=[0u8;65536];
-            let r=self.sock.read(&mut chunk).map_err(|e|e.to_string())?;
-            if r==0{return Err("RTSP connection closed".into());}
-            self.buf.extend_from_slice(&chunk[..r]);
-        }
-        Ok(self.buf.drain(..n).collect())
+        let _=self.sock.set_read_timeout(Some(Duration::from_secs(30)));
+        while self.avail()<n{ self.fill_some()?; }
+        let out=self.buf[self.pos..self.pos+n].to_vec();
+        self.pos+=n; self.compact();
+        Ok(out)
     }
     fn read_response(&mut self)->Result<(u32,HashMap<String,String>,Vec<u8>),String>{
         loop{
             loop{
-                if self.buf.windows(4).any(|w|w==b"\r\n\r\n"){break;}
-                if self.buf.first()==Some(&b'$')&&self.buf.len()>=4{
-                    let len=u16::from_be_bytes([self.buf[2],self.buf[3]]) as usize;
+                if self.buf[self.pos..].windows(4).any(|w|w==b"\r\n\r\n"){break;}
+                if self.buf.get(self.pos)==Some(&b'$')&&self.avail()>=4{
+                    let len=u16::from_be_bytes([self.buf[self.pos+2],self.buf[self.pos+3]]) as usize;
                     self.read_exact(4+len)?; continue;
                 }
-                let mut chunk=[0u8;65536];
-                let r=self.sock.read(&mut chunk).map_err(|e|e.to_string())?;
-                if r==0{return Err("RTSP connection closed".into());}
-                self.buf.extend_from_slice(&chunk[..r]);
+                self.fill_some()?;
             }
-            let pos=self.buf.windows(4).position(|w|w==b"\r\n\r\n").unwrap();
-            let head:Vec<u8>=self.buf.drain(..pos+4).collect();
+            let rel=self.buf[self.pos..].windows(4).position(|w|w==b"\r\n\r\n").unwrap();
+            let head:Vec<u8>=self.buf[self.pos..self.pos+rel+4].to_vec();
+            self.pos+=rel+4; self.compact();
             let text=String::from_utf8_lossy(&head).into_owned();
             let mut lines=text.lines();
             let first=lines.next().unwrap_or("");
@@ -1181,21 +1438,55 @@ impl Rtsp{
         log(&format!("rtsp relay open {}",parse_url(&url.replace("rtsp://","http://")).map(|u|u.host).unwrap_or_default()));
         Ok(rtsp)
     }
-    fn next_chunk(&mut self)->Option<Vec<u8>>{
+    // Coalesce catchup TS into one 64KB batch (or 30ms after the
+    // first packet) in a caller-reused buffer, instead of one
+    // ~1316-byte write per RTP packet. Partial frames stay in the
+    // offset buffer and resume on the next call.
+    fn next_batch(&mut self,out:&mut Vec<u8>)->bool{
+        out.clear();
+        let mut deadline:Option<Instant>=None;
         loop{
-            let first=self.read_exact(1).ok()?;
-            if first[0]==b'$'{
-                let h=self.read_exact(3).ok()?;
-                let len=u16::from_be_bytes([h[1],h[2]]) as usize;
-                let payload=self.read_exact(len).ok()?;
-                if h[0]!=0{continue;}
-                let ts=strip_rtp(&payload);
-                if !ts.is_empty(){return Some(ts.to_vec());}
+            if out.len()>=65536{return true;}
+            if let Some(d)=deadline{
+                if Instant::now()>=d{return true;}
+            }
+            // parse one complete interleaved frame if buffered
+            if self.avail()>=1&&self.buf[self.pos]!=b'$'{
+                let (status,_,_)=match self.read_response(){Ok(r)=>r,Err(_)=>return !out.is_empty()};
+                if status>=400{return !out.is_empty();}
                 continue;
             }
-            self.buf.insert(0,first[0]);
-            let (status,_,_)=self.read_response().ok()?;
-            if status>=400{return None;}
+            if self.avail()>=4{
+                let chan=self.buf[self.pos+1];
+                let len=u16::from_be_bytes([self.buf[self.pos+2],self.buf[self.pos+3]]) as usize;
+                if self.avail()>=4+len{
+                    let ts_start=self.pos+4;
+                    let ts=strip_rtp(&self.buf[ts_start..ts_start+len]);
+                    let (off,n)=(ts.as_ptr() as usize-self.buf.as_ptr() as usize,ts.len());
+                    if chan==0&&n>0{
+                        if deadline.is_none(){ deadline=Some(Instant::now()+Duration::from_millis(30)); }
+                        out.extend_from_slice(&self.buf[off..off+n]);
+                    }
+                    self.pos+=4+len; self.compact();
+                    continue;
+                }
+            }
+            // need more bytes: block for the first packet, then only
+            // until the 30ms coalesce deadline
+            let timeout=match deadline{
+                None=>Duration::from_secs(30),
+                Some(d)=>d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)),
+            };
+            let _=self.sock.set_read_timeout(Some(timeout));
+            match self.fill_some(){
+                Ok(_)=>{},
+                Err(e)=>{
+                    if !out.is_empty()&&(e.contains("timed out")||e.contains("WouldBlock")||e.contains("temporarily")){
+                        return true;
+                    }
+                    return !out.is_empty();
+                }
+            }
         }
     }
     fn close(&mut self){
@@ -1249,7 +1540,15 @@ fn make_operator(cfg: &Cfg) -> Result<Arc<dyn OperatorAdapter>, String> {
 struct Gateway{
     cfg:Mutex<Cfg>, operator:Arc<dyn OperatorAdapter>, hub:Hub, started:Instant,
     epg:Mutex<(u64,String,u64)>, epg_refreshing:AtomicBool,
-    probe_job:Mutex<(bool,u64,u64,Vec<Value>)>, live_probe:Mutex<HashMap<String,(Instant,bool)>>,
+    probe_job:Mutex<(bool,u64,u64,Vec<Value>,Option<Instant>,u64,u64)>, live_probe:Mutex<HashMap<String,(Instant,bool)>>,
+}
+// Auto-probe (page open) gate: fresh cache -> no; no cached
+// data at all -> yes even while playing (special case); stale
+// cache -> only when nothing is playing.
+fn probe_auto_allowed(has_cache:bool,cache_fresh:bool,active_streams:usize)->bool{
+    if cache_fresh{return false;}
+    if !has_cache{return true;}
+    active_streams==0
 }
 impl Gateway{
     fn new(cfg:Cfg)->Result<Arc<Self>,String>{
@@ -1257,7 +1556,7 @@ impl Gateway{
         let iface=cfg_iface(&cfg,"MCAST_IFACE");
         let gw=Arc::new(Gateway{cfg:Mutex::new(cfg.clone()),operator,hub:Hub::new(iface,&cfg),started:Instant::now(),
             epg:Mutex::new((0,String::new(),0)),epg_refreshing:AtomicBool::new(false),
-            probe_job:Mutex::new((false,0,0,Vec::new())),live_probe:Mutex::new(HashMap::new())});
+            probe_job:Mutex::new((false,0,0,Vec::new(),None,0,0)),live_probe:Mutex::new(HashMap::new())});
         gw.load_caches();
         Ok(gw)
     }
@@ -1311,6 +1610,13 @@ impl Gateway{
     fn login_and_warm(self:&Arc<Self>){
         let gw=self.clone();
         std::thread::spawn(move||gw.probe_merged_loop());
+        // Ring LRU reaper: free stopped groups' rings beyond the 3
+        // most recent even when nobody subscribes again.
+        let gw=self.clone();
+        std::thread::spawn(move||loop{
+            std::thread::sleep(Duration::from_secs(5));
+            gw.hub.prune_idle();
+        });
         if !self.enabled(){ log("iptv-gateway is disabled; admin page only, no operator login"); return; }
         match self.operator.ensure_login(false){
             Ok(_)=>{ self.save_channel_cache();
@@ -1340,7 +1646,7 @@ impl Gateway{
                 format!(" catchup=\"default\" catchup-source=\"http://{}:{}{}/tv?ch={}&b={{utc:YmdHMS}}&e={{utcend:YmdHMS}}\"",host,port,prefix,primary.id)
             }else{String::new()};
             let display=&cands[0].name;
-            let logo=logo_url(&cfg,&cands[0]);
+            let logo=logo_url(&host,port,&prefix,&cands[0]);
             let logo_attr=if logo.is_empty(){String::new()}else{format!(" tvg-logo=\"{}\"",logo)};
             lines.push(format!("#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\"{} quality=\"{}\" group-title=\"{}\"{} ,{}",
                 primary.epg_name,primary.epg_name,logo_attr,quality_label(display),primary.group,catch,display).replace(" ,",","));
@@ -1367,13 +1673,27 @@ impl Gateway{
     }
     fn probe_merged_loop(&self){
         loop{
-            if self.enabled(){
+            // Shared with full-probe results (live_probe): fresh
+            // entries are reused, playback and a running full probe
+            // are never competed with for multicast allowance, and
+            // lower lines are only probed when higher ones are dead.
+            if self.enabled()&&ACTIVE_STREAMS.load(Ordering::SeqCst)==0
+                &&!self.probe_job.lock().unwrap().0{
                 for (_,cands) in merge_channels(&self.operator.channels()){
                     if cands.len()<2{continue;}
                     for c in cands{
-                        let ok=parse_multicast(&c.multicast).map(|(a,p)|
-                            probe_multicast(&a,p,&self.hub.iface,1.5,20)["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
-                        self.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),ok));
+                        if ACTIVE_STREAMS.load(Ordering::SeqCst)>0{break;}
+                        let cached=self.live_probe.lock().unwrap().get(&c.multicast).cloned();
+                        let ok=match cached{
+                            Some((t,ok)) if t.elapsed()<Duration::from_secs(PROBE_CACHE_SECS)=>ok,
+                            _=>{
+                                let ok=parse_multicast(&c.multicast).map(|(a,p)|
+                                    probe_multicast(&a,p,&self.hub.iface,1.5,20)["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
+                                self.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),ok));
+                                ok
+                            }
+                        };
+                        if ok{break;}
                     }
                 }
             }
@@ -1386,7 +1706,7 @@ impl Gateway{
             if cands.len()==1{return Some(cands[0].clone());}
             for c in &cands{
                 let cached=self.live_probe.lock().unwrap().get(&c.multicast).cloned();
-                let ok=match cached{ Some((t,ok)) if t.elapsed()<Duration::from_secs(1800)=>ok,
+                let ok=match cached{ Some((t,ok)) if t.elapsed()<Duration::from_secs(PROBE_CACHE_SECS)=>ok,
                     _=>{ let ok=parse_multicast(&c.multicast).map(|(a,p)|
                             probe_multicast(&a,p,&self.hub.iface,1.5,20)["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
                         self.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),ok)); ok } };
@@ -1515,16 +1835,32 @@ impl Gateway{
         let _=std::fs::write(self.data_path("epg.xml"),xml);
         log(&format!("epg built: {} programmes",programmes));
     }
-    fn start_probe_all(self:&Arc<Self>,_seconds:f64)->bool{
+    // force=false (page open): serve the cached run for 4h and
+    // never compete with playback; force=true (manual button)
+    // always re-probes. Special case: no cached probe data at
+    // all in memory (e.g. after restart) auto-probes even while
+    // playing, otherwise the channel status stays 0/0 until the
+    // user stops playback or clicks manually. With any cached
+    // data, playback avoidance still applies. Results land in
+    // live_probe too, shared with merged-line selection.
+    fn start_probe_all(self:&Arc<Self>,_seconds:f64,force:bool)->bool{
         if !self.enabled(){return false;}
         {
             let mut job=self.probe_job.lock().unwrap();
             if job.0{return false;}
+            if !force{
+                let has_cache=!job.3.is_empty();
+                let cache_fresh=has_cache&&job.4.map(|fin|
+                    fin.elapsed()<Duration::from_secs(PROBE_CACHE_SECS)).unwrap_or(false);
+                if !probe_auto_allowed(has_cache,cache_fresh,
+                    ACTIVE_STREAMS.load(Ordering::SeqCst)){return false;}
+            }
             let mut seen=HashSet::new(); let mut targets=Vec::new();
             for c in self.channels(false){
                 if !c.multicast.is_empty()&&seen.insert(c.multicast.clone()){ targets.push((c.name,c.multicast)); }
             }
-            *job=(true,0,targets.len() as u64,Vec::new());
+            let gen=job.5+1;
+            *job=(true,0,targets.len() as u64,Vec::new(),None,gen,0);
             self.hub.stop_idle();
             let gw=self.clone();
             std::thread::spawn(move||{
@@ -1554,7 +1890,10 @@ impl Gateway{
                                 None=>json!({"addr":mcast,"ok":false}),
                             };
                             result["name"]=json!(name);
+                            gw.live_probe.lock().unwrap().insert(mcast.clone(),
+                                (Instant::now(),result["ok"].as_bool().unwrap_or(false)));
                             let mut job=gw.probe_job.lock().unwrap();
+                            job.6+=1; result["_seq"]=json!(job.6);
                             job.3.push(result); job.1+=1;
                         }
                     }));
@@ -1581,14 +1920,28 @@ impl Gateway{
                         None=>json!({"addr":mcast,"ok":false}),
                     };
                     result["name"]=json!(name);
+                    gw.live_probe.lock().unwrap().insert(mcast.clone(),
+                        (Instant::now(),result["ok"].as_bool().unwrap_or(false)));
                     let mut job=gw.probe_job.lock().unwrap();
+                    job.6+=1; result["_seq"]=json!(job.6);
                     if let Some(slot)=job.3.iter_mut().find(|r|r["addr"]==result["addr"]){ *slot=result; }
                 }
-                let mut job=gw.probe_job.lock().unwrap(); job.0=false;
+                let mut job=gw.probe_job.lock().unwrap(); job.0=false; job.4=Some(Instant::now());
                 let ok=job.3.iter().filter(|r|r["ok"].as_bool().unwrap_or(false)).count();
                 log(&format!("probe all done: {}/{} alive",ok,targets.len()));
             });
         } true
+    }
+    fn probe_status(&self,since:u64,gen:u64)->Value{
+        let job=self.probe_job.lock().unwrap();
+        // Incremental: only results newer than the client's seq;
+        // generation mismatch (new run) returns everything.
+        let results:Vec<Value>=job.3.iter()
+            .filter(|r|gen!=job.5||r["_seq"].as_u64().unwrap_or(0)>since)
+            .cloned().collect();
+        json!({"running":job.0,"done":job.1,"total":job.2,"results":results,
+            "generation":job.5,"seq":job.6,
+            "cached_age_s":job.4.map(|t|t.elapsed().as_secs())})
     }
     fn status(&self)->Value{
         let cfg=self.cfg(); let channels=self.operator.channels();
@@ -1626,9 +1979,12 @@ impl Gateway{
         let mut total_bw=0f64;
         let rows:Vec<Value>=clients.iter().map(|c|{
             let bw=stat_bandwidth(c); total_bw+=bw;
+            let (dev_name,dev_mac)=device_info(&c.client);
             json!({
                 "id":c.id,
                 "clientAddr":c.client,
+                "deviceName":dev_name,
+                "deviceIcon":if device_icon_path(&dev_mac).is_some(){format!("/api/device-icon/{}",dev_mac)}else{String::new()},
                 "serviceUrl":c.service.lock().unwrap().clone(),
                 "state":c.state.lock().unwrap().clone(),
                 "durationMs":c.started.elapsed().as_millis() as u64,
@@ -1640,7 +1996,13 @@ impl Gateway{
                 "droppedBytes":c.dropped.load(Ordering::Relaxed),
             })
         }).collect();
-        let (group_rows,pool_used,pool_total,recv_bw,recv_bytes)=self.hub.relay_groups();
+        let names:std::collections::HashMap<String,String>=self.channels(false).into_iter()
+            .filter(|c|!c.multicast.is_empty()).map(|c|(c.multicast,c.name)).collect();
+        let order:Vec<String>=clients.iter().filter_map(|c|{
+            let svc=c.service.lock().unwrap().clone();
+            svc.split("udp://").nth(1).map(|a|a.trim().to_string())
+        }).collect();
+        let (group_rows,pool_used,pool_total,recv_bw,recv_bytes)=self.hub.relay_groups(&names,&order);
         let pid=std::process::id();
         let mut workers=vec![
             json!({
@@ -1678,7 +2040,13 @@ impl Gateway{
             "totalBytesSent":RELAY_TOTAL_BYTES.load(Ordering::Relaxed),
             "uptimeMs":self.started.elapsed().as_millis() as u64,
             "version":VERSION,
-            "clients":rows,"disconnected":RELAY_DISCONNECTED.lock().unwrap().clone(),"workers":workers,
+            "clients":rows,"disconnected":RELAY_DISCONNECTED.lock().unwrap().iter().map(|r|{
+                let mut r=r.clone();
+                let (n,m)=device_info(r["clientAddr"].as_str().unwrap_or(""));
+                r["deviceName"]=json!(n);
+                r["deviceIcon"]=json!(if device_icon_path(&m).is_some(){format!("/api/device-icon/{}",m)}else{String::new()});
+                r
+            }).collect::<Vec<_>>(),"workers":workers,
         })
     }
 }
@@ -1884,13 +2252,51 @@ fn route(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream){
             if path_token_present{ return send_text(stream,403,"token path is for streams only",&cors); }
             if !admin_authorized(&cfg){ return send_text(stream,401,"login required",&cors); }
             match path.as_str(){
+                _ if path.starts_with("/api/device-icon/")=>{
+                    match device_icon_path(&path["/api/device-icon/".len()..])
+                        .and_then(|p|std::fs::read(&p).ok().map(|b|(p,b))){
+                        Some((p,b))=>{
+                            let ct=match p.extension().and_then(|e|e.to_str()).unwrap_or(""){
+                                "png"=>"image/png","jpg"|"jpeg"=>"image/jpeg",_=>"image/webp"};
+                            send(stream,200,&b,ct,&[("Cache-Control","private, max-age=86400")],&cors);
+                        }
+                        None=>send_text(stream,404,"no icon",&cors),
+                    }
+                }
                 "/api/status"=>send_json(stream,200,&gw.status(),&cors),
                 "/api/relay_status"=>send_json(stream,200,&gw.relay_status(),&cors),
                 "/api/channels"=>send_json(stream,200,&Value::Array(gw.channels(false).iter().map(|c|c.to_json()).collect()),&cors),
-                "/api/logs"=>{ let rows=LOGS.lock().unwrap().clone(); let tail=&rows[rows.len().saturating_sub(100)..];
+                "/api/logs"=>{ let rows=LOGS.lock().unwrap().clone(); let tail=&rows[rows.len().saturating_sub(500)..];
                     send_json(stream,200,&json!(tail),&cors) }
-                "/api/probe_all"=>{ let job=gw.probe_job.lock().unwrap();
-                    send_json(stream,200,&json!({"running":job.0,"done":job.1,"total":job.2,"results":job.3}),&cors) }
+                "/api/logs/export"=>{ // all retained (7-day) log files, oldest first
+                    let mut out=String::new();
+                    if let Ok(g)=LOG_DIR.lock(){ if let Some(dir)=g.as_ref(){
+                        let mut names:Vec<String>=std::fs::read_dir(dir).map(|rd|rd.flatten()
+                            .map(|e|e.file_name().to_string_lossy().into_owned())
+                            .filter(|n|log_file_day(n).is_some()).collect()).unwrap_or_default();
+                        names.sort();
+                        for n in &names{ if let Ok(s)=std::fs::read_to_string(format!("{}/{}",dir,n)){ out.push_str(&s); } }
+                    } }
+                    if out.is_empty(){ out=LOGS.lock().unwrap().join("\n"); }
+                    send(stream,200,out.as_bytes(),"text/plain; charset=utf-8",
+                        &[("Content-Disposition","attachment; filename=\"iptv-gateway-logs.txt\"")],&cors) }
+                "/api/probe_all"=>{
+                    let since=req.query.get("since").and_then(|v|v.parse().ok()).unwrap_or(0);
+                    let gen=req.query.get("gen").and_then(|v|v.parse().ok()).unwrap_or(0);
+                    send_json(stream,200,&gw.probe_status(since,gen),&cors) }
+                "/api/poll"=>{
+                    // One merged poll for the admin page: relay status
+                    // + incremental probe results + subscription
+                    // config, instead of three separate timers.
+                    let since=req.query.get("since").and_then(|v|v.parse().ok()).unwrap_or(0);
+                    let gen=req.query.get("gen").and_then(|v|v.parse().ok()).unwrap_or(0);
+                    send_json(stream,200,&json!({
+                        "relay":gw.relay_status(),
+                        "probe":gw.probe_status(since,gen),
+                        "config":{"PORT":cfg_int(&cfg,"PORT",7090),
+                            "TOKEN":cfg.get("TOKEN").cloned().unwrap_or_default(),
+                            "TOKEN_MODE":cfg.get("TOKEN_MODE").cloned().unwrap_or_else(||"content".into())},
+                    }),&cors) }
                 "/api/config"=>{
                     let mut out=serde_json::Map::new();
                     for (k,_) in defaults(){ out.insert(k.into(),json!(cfg.get(k).cloned().unwrap_or_default())); }
@@ -1905,7 +2311,7 @@ fn route(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream){
             }
         }
         _ if ["/playlist.m3u","/multicast.m3u","/multicast.json","/multicast.csv","/epg.xml","/tv","/live"].contains(&path.as_str())
-            || path.starts_with("/udp/")||path.starts_with("/rtp/")||path.starts_with("/play/")=>{
+            || path.starts_with("/udp/")||path.starts_with("/rtp/")||path.starts_with("/play/")||path.starts_with("/logo/")=>{
             if !gw.enabled(){ return send_text(stream,503,"iptv-gateway is disabled",&cors); }
             if !stream_authorized(&cfg){ return send_text(stream,403,"forbidden: token required",&cors); }
             stream_get(gw,req,stream,&cfg,&path,path_token_ok,&cors)
@@ -1942,16 +2348,20 @@ fn stream_get(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,path:&str
                         let url=format!("http://{}:{}/udp/{}",host,cfg_int(cfg,"RTP2HTTPD_PORT",5140),picked.multicast);
                         send(stream,302,b"","text/plain",&[("Location",&url)],cors);
                     }else if let Some((a,p))=parse_multicast(&picked.multicast){
-                        relay_multicast(gw,stream,&a,p,cors,&req.client,&picked.name);
+                        relay_multicast(gw,stream,&a,p,cors,&req.client,&service_label(&picked.name,&picked.multicast));
                     }else{ send_text(stream,400,"bad multicast address",cors); }
                 }
             }
         }
         "/tv"=>relay_catchup(gw,req,stream,cfg,&host,cors),
         _ if path.starts_with("/udp/")||path.starts_with("/rtp/")=>{
-            match parse_multicast(path){ Some((a,p))=>relay_multicast(gw,stream,&a,p,cors,&req.client,&format!("udp://{}:{}",a,p)),
+            match parse_multicast(path){ Some((a,p))=>{
+                let mc=format!("{}:{}",a,p);
+                let name=gw.channels(false).into_iter().find(|c|c.multicast==mc).map(|c|c.name).unwrap_or_default();
+                relay_multicast(gw,stream,&a,p,cors,&req.client,&service_label(&name,&mc))},
                 None=>send_text(stream,400,"bad multicast address",cors) }
         }
+        _ if path.starts_with("/logo/")=>serve_logo(gw,stream,cfg,path,cors),
         _ if path.starts_with("/play/")=>{
             let key=pct_decode(&path[6..]);
             relay_play(gw,stream,&key,cors,&req.client)
@@ -2018,7 +2428,7 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
         if key==channel_key(&primary)||cs.iter().any(|c|key==channel_key(c)){ cands=Some(cs); break; }
     }
     let Some(cands)=cands else{ return send_text(stream,404,"unknown channel",cors); };
-    let service=cands[0].name.clone();
+    let service=service_label(&cands[0].name,&cands[0].multicast);
     let cfg=gw.cfg();
     let Some(_guard)=acquire_stream(&cfg) else{
         log_warn("max clients reached, rejecting stream");
@@ -2035,7 +2445,7 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
         {
             if !sent{ stream_headers(stream); sent=true; }
             *stat.state.lock().unwrap()="组播传输中".into();
-            *stat.service.lock().unwrap()=c.name.clone();
+            *stat.service.lock().unwrap()=service_label(&c.name,&c.multicast);
             match relay_ring(&mut cursor,stream,zc,Duration::from_secs(8),&stat){
                     Ok(true)=>{ log(&format!("play failover: {} stalled, next line",c.name)); }
                     Ok(false)=>{ log(&format!("play failover: {} source closed, next line",c.name)); }
@@ -2089,23 +2499,25 @@ fn relay_catchup(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,host:&
             }else{ send_text(stream,502,&format!("rtsp relay failed: {}",e),cors); }
         }
         Ok(mut rtsp)=>{
-            match rtsp.next_chunk(){
-                None=>{ rtsp.close();
-                    if cfg.get("FALLBACK_RTP2HTTPD").map(|s|s=="1").unwrap_or(false){ via_rtp(stream); }
-                    else{ send_text(stream,502,"rtsp relay failed: no data",cors); } }
-                Some(first)=>{
-                    *stat.state.lock().unwrap()="RTSP 播放中".into();
-                    stream_headers(stream);
+            let mut batch:Vec<u8>=Vec::with_capacity(65536);
+            if !rtsp.next_batch(&mut batch){
+                rtsp.close();
+                if cfg.get("FALLBACK_RTP2HTTPD").map(|s|s=="1").unwrap_or(false){ via_rtp(stream); }
+                else{ send_text(stream,502,"rtsp relay failed: no data",cors); }
+            }else{
+                *stat.state.lock().unwrap()="RTSP 播放中".into();
+                stream_headers(stream);
+                loop{
+                    if stat.kill.load(Ordering::SeqCst){break;}
                     RELAY_BATCHES.fetch_add(1,Ordering::Relaxed);
-                    if stat_send(&stat,first.len() as u64,write_chunk(stream,&first)).is_ok(){
-                        while let Some(chunk)=rtsp.next_chunk(){
-                            if stat.kill.load(Ordering::SeqCst){break;}
-                            RELAY_BATCHES.fetch_add(1,Ordering::Relaxed);
-                            if stat_send(&stat,chunk.len() as u64,write_chunk(stream,&chunk)).is_err(){break;}
-                        }
-                    }
-                    rtsp.close();
+                    let q=batch.len() as u64;
+                    stat.queue.store(q,Ordering::Relaxed);
+                    stat.queue_cap.store(65536,Ordering::Relaxed);
+                    stat.queue_peak.fetch_max(q,Ordering::Relaxed);
+                    if stat_send(&stat,q,write_chunk(stream,&batch)).is_err(){break;}
+                    if !rtsp.next_batch(&mut batch){break;}
                 }
+                rtsp.close();
             }
         }
     }
@@ -2163,7 +2575,7 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                                     "MAX_CLIENTS"=>value.parse::<i64>().map(|v|v.clamp(0,1000).to_string()).unwrap_or_else(|_|"10".into()),
                                     "WORKERS"=>value.parse::<i64>().map(|v|v.clamp(1,64).to_string()).unwrap_or_else(|_|"2".into()),
                                     "UDP_RCVBUF_SIZE"=>value.parse::<i64>().map(|v|v.clamp(65536,67108864).to_string()).unwrap_or_else(|_|"4194304".into()),
-                                    "BUFFER_POOL_MAX_SIZE"=>value.parse::<i64>().map(|v|v.clamp(0,67108864).to_string()).unwrap_or_else(|_|"1048576".into()),
+                                    "BUFFER_POOL_MAX_SIZE"=>value.parse::<i64>().map(|v|v.clamp(0,67108864).to_string()).unwrap_or_else(|_|"8388608".into()),
                                     "MCAST_REJOIN_INTERVAL"=>value.parse::<i64>().map(|v|v.clamp(0,86400).to_string()).unwrap_or_else(|_|"0".into()),
                                     "LOG_LEVEL"=>if ["error","warn","info","debug"].contains(&value.to_lowercase().as_str()){value.to_lowercase()}else{"info".into()},
                                     "TOKEN_MODE"=>if value.to_lowercase()=="link"{"link".into()}else{"content".into()},
@@ -2196,7 +2608,7 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                         (restarting,
                          c.get("TOKEN").cloned().unwrap_or_default(),
                          c.get("TOKEN_MODE").cloned().unwrap_or_else(||"content".into()),
-                         c.get("SYMBOLIC_PLAY").cloned().unwrap_or_else(||"1".into()),
+                         c.get("SYMBOLIC_PLAY").cloned().unwrap_or_else(||"0".into()),
                          c.get("PORT").cloned().unwrap_or_else(||"7090".into()),
                          c.get("ENABLED").cloned().unwrap_or_else(||"1".into()))
                     };
@@ -2247,7 +2659,8 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                     }
                 }
                 "/api/probe_all"=>{
-                    let started=gw.start_probe_all(body["seconds"].as_f64().unwrap_or(2.0));
+                    let started=gw.start_probe_all(body["seconds"].as_f64().unwrap_or(2.0),
+                        body["force"].as_bool().unwrap_or(false));
                     send_json(stream,200,&json!({"started":started}),cors)
                 }
                 _=>send_text(stream,404,"not found",cors),
@@ -2264,6 +2677,7 @@ fn random_hex(n:usize)->String{
 // ---- serve + CLI ----
 fn serve(cfg:Cfg)->i32{
     set_log_level(&cfg);
+    init_log_file(&cfg);
     let gw=match Gateway::new(cfg.clone()){ Ok(g)=>g, Err(e)=>{ eprintln!("error: {}",e); return 1; } };
     let port=cfg_int(&cfg,"PORT",7090) as u16;
     let listen=cfg.get("LISTEN").cloned().unwrap_or_else(||"0.0.0.0".into());
@@ -2299,7 +2713,7 @@ fn serve(cfg:Cfg)->i32{
     }
     log(&format!("workers={} max_clients={} udp_rcvbuf={} buffer_pool={} zerocopy={} mcast_rejoin={}s log_level={}",
         workers,cfg_int(&cfg,"MAX_CLIENTS",10),cfg_int(&cfg,"UDP_RCVBUF_SIZE",4194304),
-        cfg_int(&cfg,"BUFFER_POOL_MAX_SIZE",65536),cfg_zerocopy(&cfg),
+        cfg_int(&cfg,"BUFFER_POOL_MAX_SIZE",8388608),cfg_zerocopy(&cfg),
         cfg_int(&cfg,"MCAST_REJOIN_INTERVAL",0),cfg.get("LOG_LEVEL").cloned().unwrap_or_default()));
     log(&format!("ifaces mcast={} fcc={} rtsp={} (empty in config = upstream)",
         cfg_iface(&cfg,"MCAST_IFACE"),cfg_iface(&cfg,"FCC_IFACE"),cfg_iface(&cfg,"RTSP_IFACE")));
@@ -2413,15 +2827,15 @@ mod ring_tests{
     fn group(cap:usize)->Arc<Group>{
         Arc::new(Group{addr:"239.0.0.1".into(),port:1234,
             ring:Mutex::new(Ring::new(cap)),
-            notify:Condvar::new(),clients:AtomicUsize::new(1),
+            notify:Condvar::new(),clients:AtomicUsize::new(1),positions:Mutex::new(HashMap::new()),
             packets:AtomicU64::new(0),bytes:AtomicU64::new(0),dropped:AtomicU64::new(0),
             started:Instant::now(),last_client:Mutex::new(Instant::now()),
-            stop:AtomicBool::new(false),alive:AtomicBool::new(true),sample:Mutex::new((Instant::now(),0))})
+            stop:AtomicBool::new(false),alive:AtomicBool::new(true),ever_client:AtomicBool::new(true),sample:Mutex::new((Instant::now(),0))})
     }
     #[test]
     fn wrap_read_correct(){
         let g=group(4096);
-        let mut cur=Cursor{group:g.clone(),pos:0,stat:None};
+        let mut cur=Cursor::new(g.clone(),0);
         { let mut r=g.ring.lock().unwrap(); r.write(&vec![7u8;8000]); }
         // lag 8000 > cap 4096 -> skip to head-1024, batch is all 7s
         let b=cur.read_batch(Duration::from_secs(1)).unwrap().unwrap();
@@ -2435,7 +2849,7 @@ mod ring_tests{
         let g=group(1024*1024);
         { let mut r=g.ring.lock().unwrap(); r.write(&vec![3u8;600000]); }
         // simulate subscribe precache position: head - cap/2
-        let mut cur=Cursor{group:g.clone(),pos:600000-524288,stat:None};
+        let mut cur=Cursor::new(g.clone(),600000-524288);
         let b=cur.read_batch(Duration::from_secs(1)).unwrap().unwrap();
         assert_eq!(b.len(),65536);
         assert!(b.iter().all(|&x|x==3));
@@ -2447,7 +2861,7 @@ mod ring_tests{
         let g=group(8192);
         { let mut r=g.ring.lock().unwrap();
           r.write(&vec![9u8;8000]); r.write(&vec![5u8;1000]); }
-        let mut cur=Cursor{group:g.clone(),pos:7000,stat:None};
+        let mut cur=Cursor::new(g.clone(),7000);
         match cur.next_batch(Duration::from_secs(1),true).unwrap().unwrap(){
             Batch::File{fd,segs}=>{
                 assert_eq!(segs.len(),2); // wraps ring end
@@ -2469,7 +2883,24 @@ mod ring_tests{
         }
     }
     #[test]
+    fn logo_local_first_url_and_name_guard(){
+        let mut c=Channel::default(); c.name="CCTV-1高清".into();
+        assert_eq!(logo_url("192.168.8.1",7090,"",&c),"http://192.168.8.1:7090/logo/CCTV1.png");
+        assert_eq!(logo_url("h",7090,"/t/x",&c),"http://h:7090/t/x/logo/CCTV1.png");
+        assert!(valid_logo_name("CCTV1")); assert!(valid_logo_name("北京卫视"));
+        assert!(!valid_logo_name("../etc")); assert!(!valid_logo_name("a/b")); assert!(!valid_logo_name(""));
+    }
+    #[test]
     fn symbolic_independent_of_token_mode(){
+        // defaults = current software settings (no account/token values)
+        let d: std::collections::HashMap<_,_> = defaults().into_iter().collect();
+        for (k,v) in [("MERGE_CHANNELS","1"),("TOKEN_MODE","content"),("SYMBOLIC_PLAY","0"),
+            ("LIVE_MODE","builtin"),("CATCHUP_MODE","builtin"),("ZEROCOPY","1"),
+            ("MAX_CLIENTS","10"),("WORKERS","2"),("UDP_RCVBUF_SIZE","4194304"),
+            ("BUFFER_POOL_MAX_SIZE","8388608"),("MCAST_REJOIN_INTERVAL","0"),("LOG_LEVEL","info"),
+            ("MCAST_IFACE",""),("FCC_IFACE",""),("RTSP_IFACE",""),("TOKEN",""),("USERID",""),("PASS","")] {
+            assert_eq!(d.get(k), Some(&v), "default {k}");
+        }
         // all four TOKEN_MODE x SYMBOLIC_PLAY combos keep their own value
         for (mode,sym,want) in [("content","1",true),("content","0",false),
                                 ("link","1",true),("link","0",false)]{
@@ -2486,6 +2917,20 @@ mod ring_tests{
         assert!(!symbolic_enabled(&cfg,Some(false)));
     }
     #[test]
+    fn service_label_name_above_udp_address(){
+        assert_eq!(service_label("BRTV生活高清","239.3.1.144:3005"),"BRTV生活高清\nudp://239.3.1.144:3005");
+        assert_eq!(service_label("","239.3.1.144:3005"),"udp://239.3.1.144:3005");
+    }
+    #[test]
+    fn device_ip_mac_parse(){
+        let arp="IP address HW type Flags HW address Mask Device\n192.168.8.117 0x1 0x2 40:5b:d8:81:2e:4b * br-lan\n";
+        let leases="1798799999 aa:bb:cc:dd:ee:ff 192.168.8.120 host *\n";
+        let m=parse_ip_mac(arp,leases);
+        assert_eq!(m["192.168.8.117"],"405BD8812E4B");
+        assert_eq!(m["192.168.8.120"],"AABBCCDDEEFF");
+        assert_eq!(norm_mac("00:00:00:00:00:00"),"");
+    }
+    #[test]
     fn relay_client_stats_register_and_count(){
         let (stat,guard)=register_client("192.168.8.9","测试频道","组播传输中");
         let before=RELAY_TOTAL_BYTES.load(Ordering::Relaxed);
@@ -2499,8 +2944,103 @@ mod ring_tests{
     #[test]
     fn stall_times_out(){
         let g=group(1024);
-        let mut cur=Cursor{group:g,pos:0,stat:None};
+        let mut cur=Cursor::new(g,0);
         assert!(cur.read_batch(Duration::from_millis(200)).unwrap().is_none());
         assert!(!cur.wait_first(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn idle_leaves_immediately_no_retention(){
+        let g=group(4096);
+        assert!(!g.idle()); // one client watching
+        g.clients.store(0,Ordering::SeqCst);
+        assert!(g.idle()); // last viewer gone -> leave at once, no 20s wait
+        g.ever_client.store(false,Ordering::SeqCst);
+        assert!(!g.idle()); // just created, first cursor not yet registered
+    }
+    #[test]
+    fn ring_lru_keeps_three_stopped(){
+        let hub=Hub::new(String::new(),&Cfg::new());
+        for i in 0..6u16{
+            let g=group(4096);
+            g.clients.store(0,Ordering::SeqCst);
+            g.alive.store(false,Ordering::SeqCst);
+            *g.last_client.lock().unwrap()=Instant::now()-Duration::from_secs((6-i) as u64);
+            hub.groups.lock().unwrap().insert((format!("239.0.0.{}",i),1234),g);
+        }
+        hub.prune_idle();
+        let groups=hub.groups.lock().unwrap();
+        assert_eq!(groups.len(),3);
+        assert!(groups.contains_key(&("239.0.0.5".to_string(),1234)));
+        assert!(!groups.contains_key(&("239.0.0.0".to_string(),1234)));
+    }
+    #[test]
+    fn pool_usage_is_real_lag_not_wrapped_head(){
+        // ring wrapped many times over: usage must be cursor lag,
+        // not 100% (head.min(cap) bug)
+        let hub=Hub::new(String::new(),&Cfg::new());
+        let g=group(8192);
+        { let mut r=g.ring.lock().unwrap(); r.write(&vec![1u8;100000]); }
+        let mut cur=Cursor::new(g.clone(),100000-64);
+        hub.groups.lock().unwrap().insert(("239.0.0.1".into(),1234),g.clone());
+        let (rows,used_kb,total_kb,_,_)=hub.relay_groups(&HashMap::new(),&[]);
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["poolUsedKb"].as_u64().unwrap(),0); // 64B lag -> 0KB
+        assert_eq!(rows[0]["poolTotalKb"].as_u64().unwrap(),8);
+        assert_eq!((used_kb,total_kb),(0,8));
+        // slowest viewer decides: add a lagging cursor 4KB behind
+        let _slow=Cursor::new(g.clone(),100000-4096);
+        let (rows,used_kb,_,_,_)=hub.relay_groups(&HashMap::new(),&[]);
+        assert_eq!(rows[0]["poolUsedKb"].as_u64().unwrap(),4);
+        assert_eq!(used_kb,4);
+        cur.pos=100000; cur.sync_pos();
+    }
+    #[test]
+    fn probe_auto_no_cache_probes_even_while_playing(){
+        assert!(probe_auto_allowed(false,false,2)); // no data: special case
+        assert!(probe_auto_allowed(false,false,0));
+        assert!(!probe_auto_allowed(true,true,0)); // fresh cache
+        assert!(!probe_auto_allowed(true,true,2));
+        assert!(!probe_auto_allowed(true,false,1)); // stale cache: avoid playback
+        assert!(probe_auto_allowed(true,false,0));
+    }
+    #[test]
+    fn rtsp_batch_coalesces_packets(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let writer=std::thread::spawn(move||{
+            let (mut sock,_)=listener.accept().unwrap();
+            // 60 interleaved RTP frames, each 1316B TS payload
+            for _ in 0..60{
+                let mut frame=vec![b'$',0,0,0];
+                let mut rtp=vec![0x80u8,0x21,0,1,0,0,0,0,0,0,0,1];
+                rtp.extend_from_slice(&vec![0x47u8;1316]);
+                let len=rtp.len() as u16;
+                frame[2]=(len>>8) as u8; frame[3]=len as u8;
+                frame.extend_from_slice(&rtp);
+                sock.write_all(&frame).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let sock=TcpStream::connect(addr).unwrap();
+        let mut rtsp=Rtsp{sock,buf:Vec::with_capacity(131072),pos:0,cseq:0,
+            session:String::new(),url:String::new(),opened:true};
+        let mut out:Vec<u8>=Vec::with_capacity(65536);
+        assert!(rtsp.next_batch(&mut out));
+        // coalesced well beyond one 1316B packet, TS sync intact
+        assert!(out.len()>=50*1316,"batch only {}",out.len());
+        assert!(out.iter().all(|&x|x==0x47));
+        writer.join().unwrap();
+    }
+    #[test]
+    fn log_retention_7_days(){
+        assert_eq!(days_from_civil(1970,1,1),0);
+        assert_eq!(days_from_civil(2027,1,8)-days_from_civil(2027,1,1),7);
+        assert_eq!(log_file_day("iptv-gateway-2027-01-01.log"),Some(days_from_civil(2027,1,1)));
+        assert_eq!(log_file_day("other.log"),None);
+        // today + previous 6 days kept, 7+ days ago pruned
+        let today=days_from_civil(2027,1,8);
+        assert!(today-log_file_day("iptv-gateway-2027-01-02.log").unwrap()<LOG_RETAIN_DAYS);
+        assert!(today-log_file_day("iptv-gateway-2027-01-01.log").unwrap()>=LOG_RETAIN_DAYS);
     }
 }

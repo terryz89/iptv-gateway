@@ -7,7 +7,7 @@ OUT="${1:-../dist-rust}"
 mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 BIN=target/x86_64-unknown-linux-musl/release/iptv-gateway
 [ -x "$BIN" ] || { echo "build first: cargo build --release --target x86_64-unknown-linux-musl"; exit 1; }
-SRC=..
+SRC=../iptv-gateway-1.4.2
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/payload"
 cp -r "$SRC/files/." "$WORK/payload/"
@@ -32,6 +32,9 @@ done
 # 频道状态红/绿数字与其它统计数字同大小（.stat b 内 span 不被 12px 标签样式缩小）
 grep -q '.stat b span{font-size:inherit' assets/admin_html.html || \
   { echo "Probe count numbers not same size as other stats"; exit 1; }
+# 频道统计小框数字文字居中
+grep -q 'box-shadow:0 1px 3px rgba(20,40,80,.06);text-align:center' assets/admin_html.html || \
+  { echo "Channel stat boxes not centered"; exit 1; }
 # 全部设置项在 LuCI 账号配置，Web 页不再有设置表单
 for k in MERGE_CHANNELS TOKEN_MODE SYMBOLIC_PLAY LIVE_MODE CATCHUP_MODE ZEROCOPY \
          MAX_CLIENTS WORKERS UDP_RCVBUF_SIZE BUFFER_POOL_MAX_SIZE \
@@ -72,8 +75,8 @@ grep -q '<h2>IPTV Gateway 状态' assets/admin_html.html && \
 # 状态卡下不再显示版本/上游接口/直播/回看/令牌一行
 grep -q 'statusline\|上游接口.*直播.*回看.*令牌' assets/admin_html.html && \
   { echo "Web status card still has version/upstream/mode/token line"; exit 1; }
-grep -q '/api/relay_status' assets/admin_html.html || \
-  { echo "Web status card does not read /api/relay_status"; exit 1; }
+grep -q '/api/poll' assets/admin_html.html || \
+  { echo "Web status card does not read merged /api/poll"; exit 1; }
 grep -q 'rtp2httpd 状态\|rtp2httpd_status' assets/admin_html.html src/main.rs && \
   { echo "Status card still uses rtp2httpd data"; exit 1; }
 # Web 状态区按 rtp2httpd status 排版：渐变横幅/四统计卡/连接区/工作进程卡，数据仍是网关自身
@@ -87,11 +90,19 @@ for k in 'max-width:1440px' subrow tablewrap; do
 done
 grep -q '已连接到 rtp2httpd' assets/admin_html.html && \
   { echo "Status hero still says connected to rtp2httpd"; exit 1; }
-# 订阅地址在状态卡上面；内网使用/公网使用用语
-grep -q '内网使用' assets/admin_html.html && grep -q '公网使用' assets/admin_html.html || \
-  { echo "Subscription wording is not 内网使用/公网使用"; exit 1; }
+# 订阅地址在状态卡上面；内网订阅/公网订阅用语，全界面不再「内网使用/公网使用」
+grep -q '>内网订阅<' assets/admin_html.html && grep -q '>公网订阅<' assets/admin_html.html || \
+  { echo "Subscription wording is not 内网订阅/公网订阅"; exit 1; }
+grep -q '内网使用\|公网使用' assets/admin_html.html assets/setup_html.html assets/login_html.html \
+  "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
+  { echo "Subscription wording still 内网使用/公网使用"; exit 1; }
 grep -q '家里用\|公网用（' assets/admin_html.html && \
   { echo "Subscription wording still 家里用/公网用"; exit 1; }
+# LuCI 订阅用语：内网订阅/公网订阅，不再「家里订阅」
+grep -q '内网订阅：' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || \
+  { echo "LuCI subscription wording is not 内网订阅"; exit 1; }
+grep -q '家里订阅' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
+  { echo "LuCI subscription wording still 家里订阅"; exit 1; }
 [ "$(grep -n '订阅地址' assets/admin_html.html | head -1 | cut -d: -f1)" -lt "$(grep -n '<h2>频道</h2>' assets/admin_html.html | head -1 | cut -d: -f1)" ] || \
   { echo "Subscription card is not above channel card"; exit 1; }
 grep -q '<h2>状态</h2>' assets/admin_html.html && \
@@ -107,6 +118,65 @@ grep -q 'queue_peak.fetch_max' src/main.rs || { echo "Backend missing real queue
 grep -q '出门\|外网' assets/admin_html.html assets/setup_html.html assets/login_html.html \
   "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
   { echo "Page wording not unified to 公网"; exit 1; }
+# 台标本地优先：订阅指向网关 /logo/，本地没有才抓外部并缓存
+for k in '/logo/' 'logos' 'logo cached from external'; do
+  grep -q "$k" src/main.rs || { echo "Logo local-first missing $k"; exit 1; }
+done
+# 四项优化：环LRU/回看攒包/探测缓存共用/轮询合并增量隐藏暂停
+for k in prune_idle 'ring LRU evict' next_batch 'probe_status' '/api/poll' 'cached_age_s'; do
+  grep -q "$k" src/main.rs || { echo "Optimization missing $k in backend"; exit 1; }
+done
+for k in '/api/poll' visibilitychange probeAll\(true\) probeAll\(false\) applyProbeStatus; do
+  grep -q "$k" assets/admin_html.html || { echo "Optimization missing $k in Web page"; exit 1; }
+done
+# 刷新页面缓存探测结果立即显示：计数取 probeMap 且行渲染后重贴
+for k in 'Re-apply cached probe results' 'Object.values(probeMap)'; do
+  grep -q "$k" assets/admin_html.html || { echo "Cached probe display fix missing $k"; exit 1; }
+done
+# 组播 rtp2httpd 策略：没人看立即退组不留空闲，环 LRU 3 复用
+grep -q 'rtp2httpd policy: no viewers' src/main.rs || { echo "Multicast immediate-leave policy missing"; exit 1; }
+grep -q 'elapsed()>Duration::from_secs(20)' src/main.rs && { echo "Multicast still retains idle groups 20s"; exit 1; }
+# 无探测缓存数据特例：自动测不管播放；有缓存仍避让播放
+grep -q 'fn probe_auto_allowed' src/main.rs || { echo "No-cache auto-probe special case missing"; exit 1; }
+grep -q 'probe_auto_no_cache_probes_even_while_playing' src/main.rs || { echo "No-cache auto-probe test missing"; exit 1; }
+# 探测缓存 4 小时（全量探测与合并选线共用同一常量）
+grep -q 'PROBE_CACHE_SECS: u64 = 4\*60\*60' src/main.rs || { echo "Probe cache is not 4h"; exit 1; }
+grep -q 'Duration::from_secs(1800)' src/main.rs && { echo "Probe cache still 30min somewhere"; exit 1; }
+grep -q "setInterval(pollUrls\|setInterval(loadGw" assets/admin_html.html && \
+  { echo "Web page still has separate poll timers"; exit 1; }
+# Web 页不显示「组播获取」标题与导出链接段
+grep -q '<h2>组播获取</h2>\|channelAcquire 自动获取\|>multicast.csv<\|>multicast.json<' assets/admin_html.html && \
+  { echo "Web page still shows multicast export section"; exit 1; }
+# 连接服务列：频道名称在网络地址 udp:// 上面两行
+for k in svcname svcaddr; do
+  grep -q "$k" assets/admin_html.html || { echo "Connection service two-line label missing $k"; exit 1; }
+done
+grep -q 'fn service_label' src/main.rs || { echo "Backend missing service_label (name above udp address)"; exit 1; }
+# 客户端设备名称图标：IP->MAC->IconHub meta/icons，查不到只显示 IP
+for k in devcell devicon devname devip deviceName deviceIcon; do
+  grep -q "$k" assets/admin_html.html || { echo "Client device name/icon missing $k"; exit 1; }
+done
+grep -q '/etc/iconhub/meta.json' src/main.rs || { echo "Backend missing IconHub meta lookup"; exit 1; }
+# 客户端列不显示 PID（单进程多线程，同 PID 无意义）
+grep -q 'c\.pid\|工作进程 PID:' assets/admin_html.html && { echo "Client column still shows PID"; exit 1; }
+# Worker 组播行与连接行对齐：同顺序、带频道名+udp地址
+grep -q 'Worker rows aligned with connection rows' src/main.rs || { echo "Worker rows not aligned with connections"; exit 1; }
+# 缓冲池显示实际滞后占用（最慢游标），不是环绕后恒100%
+grep -q 'Pool usage is the real lag' src/main.rs || { echo "Pool usage not real lag"; exit 1; }
+grep -q 'let used=head.min(cap)' src/main.rs && { echo "Pool usage still head.min(cap) (pinned 100%)"; exit 1; }
+# 日志本地保存7天轮转，重启保留，Web可看
+grep -q 'LOG_RETAIN_DAYS: i64 = 7' src/main.rs || { echo "Log retention is not 7 days"; exit 1; }
+grep -q 'init_log_file' src/main.rs || { echo "Log file init/reload missing"; exit 1; }
+grep -q '本地保存 7 天\|本地保存7天' assets/admin_html.html "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && { echo "Log UI still shows local-retention note"; exit 1; }
+grep -q '/api/logs/export' src/main.rs || { echo "Log export endpoint missing"; exit 1; }
+grep -q "'导出日志'" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI log export button missing"; exit 1; }
+# 导出日志在日志级别下面（otherRows 末项 LOG_LEVEL 之后追加 logExportRow）
+grep -q 'concat(otherRows).concat(\[ logExportRow \])' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI log export not under log level"; exit 1; }
+[ "$(grep -c '/api/logs/export' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js")" -eq 1 ] || { echo "LuCI log export duplicated (bottom button not removed)"; exit 1; }
+# Token 说明是注释：弱化小字灰色 + 轻背景左边框，与正式内容区分
+for k in tokennote tnrow tnlab 'border-left:3px solid #d3dde8' 'background:#f7f9fc' 'font-size:11.5px' 'grid-template-columns:1fr 1fr'; do
+  grep -q "$k" assets/admin_html.html || { echo "Token note comment style missing $k"; exit 1; }
+done
 rm -rf "$WORK/payload/usr/lib/iptv-gateway"
 cp "$BIN" "$WORK/payload/usr/bin/iptv-gateway"
 sed -i 's|procd_set_param command .*|procd_set_param command /usr/bin/iptv-gateway serve|' "$WORK/payload/etc/init.d/iptv-gateway"

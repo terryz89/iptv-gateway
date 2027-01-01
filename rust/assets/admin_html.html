@@ -44,6 +44,14 @@ border:1px solid #e6ecf2;border-radius:10px;padding:9px 12px;margin:8px 0;backgr
 .subrow .sublab{flex:none;font-weight:600;color:#33475e;font-size:13px;min-width:118px}
 .subrow .mono{flex:1;min-width:220px;font-size:13px}
 .subrow button{margin:0}
+.tokennote{display:grid;grid-template-columns:1fr 1fr;column-gap:28px;box-sizing:border-box;margin:14px 2px 2px;padding:8px 12px 8px 14px;color:#7c8a99;
+font-size:11.5px;line-height:1.65;background:#f7f9fc;
+border-left:3px solid #d3dde8;border-radius:0 8px 8px 0}
+@media(max-width:900px){.tokennote{grid-template-columns:1fr}}
+.tokennote .tnrow{display:flex;gap:8px;flex-wrap:wrap;padding:1px 0}
+.tokennote .tnlab{flex:none;font-weight:500;color:#6b7a89;min-width:104px}
+.tokennote .tnlab:after{content:"：";color:#a3b0bd}
+.tokennote .tntxt{flex:1;min-width:0}
 .tablewrap{overflow:auto;border:1px solid #e6ecf2;border-radius:12px;margin-top:12px}
 .tablewrap thead th{position:sticky;top:0;background:#f2f6fb;z-index:1}
 .tablewrap tbody tr:hover td{background:#f6f9fd}
@@ -79,7 +87,7 @@ display:flex;align-items:center;justify-content:center}
 .bigstat:nth-child(3) .ico{background:#d4e9fb;color:#1a6fc4}
 .bigstat:nth-child(4) .ico{background:#fbe7c8;color:#c47a12}
 .stat{background:linear-gradient(135deg,#eef3f9,#fff 75%);border-radius:12px;padding:12px;
-box-shadow:0 1px 3px rgba(20,40,80,.06)}
+box-shadow:0 1px 3px rgba(20,40,80,.06);text-align:center}
 .conncard,.workcard{background:#fff;border-radius:14px;padding:18px;margin:12px 0;
 box-shadow:0 1px 4px rgba(20,40,80,.08)}
 .conncard h2,.workcard h2{font-size:17px;margin:0}
@@ -110,6 +118,12 @@ background:#e7f6ec;color:#14763a;border:1px solid #bfe6cc;white-space:nowrap}
 .qhead b{color:#243447;font-weight:600}
 .qgrid{display:grid;grid-template-columns:1fr 1fr;gap:5px 14px;margin-top:7px;font-size:11px;color:#5a6b7c}
 .qgrid b{display:block;color:#243447;font-weight:600;margin-top:1px;white-space:nowrap}
+.svcname{display:block;font-weight:600}
+.devcell{display:flex;align-items:center;gap:10px;min-width:0}
+.devicon{width:36px;height:36px;object-fit:contain;border-radius:8px;flex:none}
+.devname{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.devip{display:block;color:#7c8a99;font-size:12px}
+.svcaddr{display:block;font-size:11px;color:#5a6b7c;font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all;margin-top:2px}
 .discbtn{padding:5px 12px;border-radius:8px;border:1px solid #f0c9c9;background:#fdf2f2;
 color:#b3261e;font-size:12px;cursor:pointer;white-space:nowrap}
 .discbtn:hover{background:#b3261e;color:#fff}
@@ -137,24 +151,27 @@ justify-content:space-between;gap:8px;font-size:12px;color:#5a6b7c}
 <p>直播组播获取 + 回看签名 + 节目单，一个服务搞定</p></header>
 <main>
 <div class="card"><h2>订阅地址（填到 APTV 等播放器）</h2>
-<div class="subrow"><span class="sublab">内网使用</span><span class="mono" id="lanurl"></span>
+<div class="subrow"><span class="sublab">内网订阅</span><span class="mono" id="lanurl"></span>
 <button class="small ghost" onclick="copyText('lanurl',this)">复制</button></div>
-<div class="subrow"><span class="sublab">公网使用</span><span class="mono" id="exturl"></span>
+<div class="subrow"><span class="sublab">公网订阅</span><span class="mono" id="exturl"></span>
 <button class="small ghost" onclick="copyText('exturl',this)">复制</button></div>
 <div class="subrow"><span class="sublab">纯组播列表</span><span class="mono" id="mcasturl"></span>
 <button class="small ghost" onclick="copyText('mcasturl',this)">复制</button></div>
 <div class="subrow"><span class="sublab">节目单 EPG</span><span class="mono" id="epgurl"></span>
 <button class="small ghost" onclick="copyText('epgurl',this)">复制</button></div>
-<p class="muted">Token 方式只管令牌位置：内容式订阅 <span class="mono">?token=</span>；
-链接式订阅链接带 <span class="mono">/t/令牌/</span>。符号播放路径是 LuCI 设置里的独立开关，
-与 Token 方式无关，家里无令牌订阅也能单独用。公网使用把局域网 IP 换成 DDNS 域名。带令牌的地址等于钥匙，不要公开分享。在家不要用 DDNS 域名版。</p></div>
+<div class="tokennote">
+<div class="tnrow"><span class="tnlab">Token 方式</span><span class="tntxt">只管令牌位置：内容式订阅 <span class="mono">?token=</span>；链接式订阅链接带 <span class="mono">/t/令牌/</span>。</span></div>
+<div class="tnrow"><span class="tnlab">符号播放路径</span><span class="tntxt">LuCI 设置里的独立开关，与 Token 方式无关，家里无令牌订阅也能单独用。</span></div>
+<div class="tnrow"><span class="tnlab">公网订阅</span><span class="tntxt">把局域网 IP 换成 DDNS 域名；在家不要用 DDNS 域名版。</span></div>
+<div class="tnrow"><span class="tnlab">注意</span><span class="tntxt">带令牌的地址等于钥匙，不要公开分享。</span></div>
+</div></div>
 
 <div class="status-hero">
 <div class="hero-top"><div style="display:flex;gap:8px;flex-wrap:wrap">
 <span class="pill conn"><span class="dot ok"></span><span id="gwconn">连接中…</span></span>
 <span class="pill" id="gwline">更新时间 —</span></div>
 <label class="unitbox">带宽单位
-<select id="bwunit" onchange="loadGw()"><option value="mbps">Mbps</option>
+<select id="bwunit" onchange="pollOnce()"><option value="mbps">Mbps</option>
 <option value="kbps">Kbps</option><option value="mbs">MB/s</option></select></label></div>
 <div class="hero-meta" id="herometa">运行时间 —<br>版本 —</div></div>
 
@@ -166,19 +183,14 @@ justify-content:space-between;gap:8px;font-size:12px;color:#5a6b7c}
 
 <div class="conncard"><div class="cardhead"><h2>连接</h2>
 <label class="switch">显示已断开连接
-<input type="checkbox" id="showdead" onchange="loadGw()"><span class="track"></span></label></div>
+<input type="checkbox" id="showdead" onchange="pollOnce()"><span class="track"></span></label></div>
 <div id="gwclients"></div></div>
 
 <div class="workcard"><div class="cardhead"><h2>工作进程统计</h2></div>
 <div class="workers" id="gwworkers"></div></div>
 
-<div class="card"><h2>组播获取</h2>
-<p class="muted">频道与组播地址来自运营商 channelAcquire 自动获取。
-导出：<a href="/multicast.m3u">multicast.m3u</a> ·
-<a href="/multicast.csv">multicast.csv</a> ·
-<a href="/multicast.json">multicast.json</a> ·
-<a href="/playlist.m3u">playlist.m3u（直播+回看）</a></p>
-<button onclick="probeAll()">探测全部组播是否通</button>
+<div class="card">
+<button onclick="probeAll(true)">探测全部组播是否通</button>
 <span class="muted" id="probeinfo"></span>
 <div class="tablewrap" style="max-height:560px"><table>
 <thead><tr><th>号</th><th class="center">状态</th><th>频道</th><th class="center">分组</th><th class="center">组播地址</th>
@@ -226,8 +238,15 @@ function renderProbeCounts(){
  if(r)r.textContent=probeBad==null?'—':probeBad;
 }
 function recountProbeDots(){
- probeOk=document.querySelectorAll('#channels .dot.ok').length;
- probeBad=document.querySelectorAll('#channels .dot.bad').length;
+ // Counts come from probeMap (cached results included), not just
+ // the dots currently in the DOM: on refresh the first poll can
+ // land before the channel rows render, and DOM counting then
+ // wiped the cached green/red counts back to a partial/zero.
+ const vals=Object.values(probeMap);
+ if(vals.length){probeOk=vals.filter(Boolean).length;
+  probeBad=vals.length-probeOk;}
+ else{probeOk=document.querySelectorAll('#channels .dot.ok').length;
+  probeBad=document.querySelectorAll('#channels .dot.bad').length;}
  renderProbeCounts();
 }
 async function loadStatus(){
@@ -255,10 +274,12 @@ function renderUrls(c){
   ?base+'/t/'+encodeURIComponent(lastCfg.TOKEN)+'/playlist.m3u'
   :base+'/playlist.m3u?token='+encodeURIComponent(lastCfg.TOKEN));
 }
-async function pollUrls(){
- // Token may be regenerated from LuCI while this page stays open:
- // re-read config and repaint the subscription addresses in place.
- try{renderUrls(await jget('/api/config'))}catch(e){}
+let lastCfgJson='';
+function applyCfg(c){
+ // Token may be regenerated from LuCI while this page stays open;
+ // repaint subscription addresses only when config actually changed.
+ const j=JSON.stringify(c||{});
+ if(j!==lastCfgJson){lastCfgJson=j;renderUrls(c)}
 }
 async function doLogin(){try{await jpost('/api/login');
  await loadStatus();await loadChannels();alert('登录成功，频道/组播已更新');
@@ -270,7 +291,10 @@ async function loadChannels(){const rows=await jget('/api/channels');
   '</td><td class="center">'+c.group+
   '</td><td class="mono center">'+c.multicast+'</td><td class="center">'+(c.timeshift?'✓':'')+
   '</td><td class="center"><button class="small ghost" onclick="probeOne(this,\''+
-  c.multicast+'\')">探测</button> <span class="muted"></span></td></tr>').join('');recountProbeDots()}
+  c.multicast+'\')">探测</button> <span class="muted"></span></td></tr>').join('');
+ // Re-apply cached probe results that arrived before rows existed
+ for(const a in probeMap)applyProbe(a,probeMap[a]);
+ recountProbeDots()}
 function applyProbe(addr,ok){
  const tr=document.querySelector('tr[data-addr="'+addr+'"]');if(!tr)return;
  const dot=tr.querySelector('.dot');
@@ -280,27 +304,39 @@ function applyProbe(addr,ok){
 async function probeOne(btn,addr){const span=btn.nextElementSibling;
  span.textContent='探测中…';
  try{const r=await jpost('/api/probe',{addr:addr,seconds:3});
-  applyProbe(addr,!!r.ok);recountProbeDots();
+  applyProbe(addr,!!r.ok);probeMap[addr]=!!r.ok;recountProbeDots();
   span.innerHTML=r.ok?'<span class="ok">'+r.bitrate_mbps+' Mbps</span>':'';
- }catch(e){applyProbe(addr,false);recountProbeDots();span.innerHTML=''}}
-let probeTimer=null,probeStart=0;
-async function probeAll(){
- // Opening the page auto-probes; if a run is already going this just
- // follows it. Dots/row colours update live as results land.
- try{await jpost('/api/probe_all',{seconds:1.2})}catch(e){}
- if(!probeStart)probeStart=Date.now();
- $('probeinfo').textContent='探测中…';
- clearInterval(probeTimer);
- const tick=async()=>{try{const j=await jget('/api/probe_all');
-  for(const r of j.results)applyProbe(r.addr,!!r.ok);
-  recountProbeDots();
-  const ok=j.results.filter(r=>r.ok).length;
-  const secs=Math.round((Date.now()-probeStart)/1000);
+ }catch(e){applyProbe(addr,false);probeMap[addr]=false;recountProbeDots();span.innerHTML=''}}
+let probeStart=0,probeSeq=0,probeGen=0;const probeMap={};
+async function probeAll(force){
+ // Page open (force=false): cached results for 4h, no probing
+ // while playing -- unless no cached data at all (after restart),
+ // then auto-probe even while playing. Manual: always re-probe.
+ // Progress arrives incrementally through the merged poll.
+ try{await jpost('/api/probe_all',{seconds:1.2,force:!!force})}catch(e){}
+ if(force){probeStart=Date.now();$('probeinfo').textContent='探测中…'}
+ pollOnce();
+}
+function applyProbeStatus(j){
+ if(!j)return;
+ if(j.generation!==probeGen){probeGen=j.generation;probeSeq=0;
+  for(const k in probeMap)delete probeMap[k]}
+ for(const r of j.results){applyProbe(r.addr,!!r.ok);probeMap[r.addr]=!!r.ok;
+  if(r._seq>probeSeq)probeSeq=r._seq}
+ if(j.seq>probeSeq&&!j.running)probeSeq=j.seq;
+ recountProbeDots();
+ const ok=Object.values(probeMap).filter(Boolean).length;
+ if(j.running){
+  if(!probeStart)probeStart=Date.now();
+  $('probeinfo').textContent='探测中 '+j.done+'/'+j.total+'，通 '+ok+' 个';
+ }else if(j.total){
+  const secs=probeStart?Math.round((Date.now()-probeStart)/1000):0;
   $('probeinfo').textContent='已探测 '+j.done+'/'+j.total+'，通 '+ok+' 个'+
-   (j.running?'':'（完成，用时 '+secs+' 秒）');
-  if(!j.running){clearInterval(probeTimer);probeStart=0}
- }catch(e){}};
- tick();probeTimer=setInterval(tick,500)}
+   (j.cached_age_s!=null&&j.cached_age_s>5?'（缓存 '+(j.cached_age_s>=3600?(j.cached_age_s/3600).toFixed(1)+' 小时前':Math.round(j.cached_age_s/60)+' 分钟前')+'）':
+    (secs?'（完成，用时 '+secs+' 秒）':''));
+  probeStart=0;
+ }
+}
 async function loadLogs(){const rows=await jget('/api/logs');
  $('logs').textContent=rows.join('\n')||'暂无日志'}
 
@@ -323,7 +359,7 @@ async function discClient(id,btn){
  if(!confirm('断开这个连接？'))return;
  btn.disabled=true;btn.textContent='断开中…';
  try{await jpost('/api/disconnect',{id:id})}catch(e){alert('断开失败：'+e.message)}
- setTimeout(loadGw,600)}
+ setTimeout(pollOnce,600)}
 function connRow(c,dead){
  const st=dead?'已断开':(c.state||'-');
  const cls=dead?' dead':(st.indexOf('连接中')>=0?' connecting':'');
@@ -338,14 +374,16 @@ function connRow(c,dead){
   '<span>队列上限<b>'+(cap?fmtBytes(cap):'—')+'</b></span>'+
   '<span>峰值占用<b>'+fmtBytes(peak)+(cap?'（'+peakPct.toFixed(1)+'%）':'')+'</b></span>'+
   '<span>丢弃字节<b>'+fmtBytes(c.droppedBytes||0)+'</b></span></div></div>';
- return '<div class="connrow'+(dead?' dead':'')+'"><span class="mono">'+esc(c.clientAddr)+
- '</span><span>'+esc(c.serviceUrl)+'</span><span><span class="statebadge'+cls+'">'+esc(st)+
+ const dev=(c.deviceName||c.deviceIcon)?'<span class="devcell">'+(c.deviceIcon?'<img class="devicon" src="'+esc(c.deviceIcon)+'" alt="">':'')+
+  '<span>'+(c.deviceName?'<span class="devname">'+esc(c.deviceName)+'</span>':'')+'<span class="devip mono">'+esc(c.clientAddr)+'</span></span></span>'
+  :'<span><span class="mono">'+esc(c.clientAddr)+'</span></span>';
+ return '<div class="connrow'+(dead?' dead':'')+'">'+dev+
+ '<span>'+(function(){const p=String(c.serviceUrl||'').split('\n');return p.length>1?'<span class="svcname">'+esc(p[0])+'</span><span class="svcaddr">'+esc(p.slice(1).join(' '))+'</span>':esc(p[0])})()+'</span><span><span class="statebadge'+cls+'">'+esc(st)+
  '</span></span><span>'+fmtDur(c.durationMs)+'</span><span>'+(dead?'—':fmtBps(c.currentBandwidth))+
  '</span><span>'+fmtBytes(c.bytesSent)+'</span><span>'+qcell+'</span><span>'+
  (dead?'':'<button class="discbtn" onclick="discClient('+(+c.id||0)+',this)">断开</button>')+
  '</span></div>'}
-async function loadGw(){
- try{const r=await jget('/api/relay_status');
+function renderGw(r){
   if(r.error)throw new Error(r.error);
   $('gwconn').textContent='已连接到 IPTV Gateway';
   $('gwline').textContent='更新时间 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
@@ -384,8 +422,19 @@ async function loadGw(){
    '</td></tr><tr><td>累计发送</td><td class="r">'+esc(fmtBytes(w.totalBytes))+
    '</td><td>带宽</td><td class="r">'+esc(fmtBps(w.currentBandwidth))+'</td></tr></table></div></div></div>';
   }).join('')||'<div class="emptybox">暂无工作进程</div>';
+}
+// One merged poll (relay + incremental probe + config) every 2s,
+// paused while the page is hidden, resumed immediately on show.
+let polling=false;
+async function pollOnce(){
+ if(polling||document.hidden)return;polling=true;
+ try{const j=await jget('/api/poll?since='+probeSeq+'&gen='+probeGen);
+  renderGw(j.relay);applyProbeStatus(j.probe);applyCfg(j.config);
  }catch(e){$('gwconn').textContent='未连接';
-  $('gwline').textContent='状态读取失败：'+e.message}}
-loadStatus();pollUrls();loadGw();setInterval(loadGw,2000);loadChannels().then(()=>probeAll());loadLogs();
-setInterval(pollUrls,5000);
+  $('gwline').textContent='状态读取失败：'+e.message}
+ polling=false;
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollOnce()});
+loadStatus();pollOnce();setInterval(pollOnce,2000);
+loadChannels().then(()=>probeAll(false));loadLogs();
 </script></body></html>

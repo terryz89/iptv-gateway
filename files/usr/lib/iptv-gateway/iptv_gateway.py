@@ -50,7 +50,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.3"
+VERSION = "1.4.2"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -897,6 +897,7 @@ class _Group:
 
     def _run(self):
         self.sock.settimeout(1.0)
+        last_idle_check = time.time()
         while not self.stop.is_set():
             try:
                 packet, _ = self.sock.recvfrom(65536)
@@ -909,6 +910,18 @@ class _Group:
                 continue
             except OSError:
                 break
+            # Idle check must also run on the data path: a group
+            # with traffic but no clients never times out, so it
+            # would hold its operator multicast slot forever and
+            # starve later joins/probes.
+            now = time.time()
+            if now - last_idle_check >= 1.0:
+                last_idle_check = now
+                with self.lock:
+                    idle = not self.clients and \
+                        now - self.last_client_at > 5
+                if idle:
+                    break
             payload = strip_rtp(packet)
             if not payload:
                 continue
@@ -983,14 +996,19 @@ class MulticastHub:
 
 def probe_multicast(addr, port, iface, seconds=3.0, early_ok=0):
     """Join a group briefly and measure what actually arrives."""
-    seconds = max(0.5, min(float(seconds), 10.0))
+    seconds = max(0.3, min(float(seconds), 10.0))
     sock = _join_multicast(addr, port, iface)
-    sock.settimeout(0.5)
     packets = ts_packets = raw_bytes = ts_bytes = 0
     first_at = None
     deadline = time.time() + seconds
     try:
-        while time.time() < deadline:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            # Wake exactly at the deadline; a fixed 0.5s timeout
+            # overshot every dead channel by up to half a second.
+            sock.settimeout(min(0.25, remaining))
             try:
                 packet, _ = sock.recvfrom(65536)
             except socket.timeout:
@@ -1233,7 +1251,7 @@ class Gateway:
         self._epg = {"at": 0, "xml": "", "programmes": 0}
         self._epg_lock = threading.Lock()
         self._probe_job = {"running": False, "done": 0, "total": 0,
-                           "results": {}}
+                           "results": {}, "elapsed_s": None}
         self._live_probe_cache = {}   # multicast -> (at, ok)
         self._load_channel_cache()
         self._load_epg_cache()
@@ -1393,6 +1411,10 @@ class Gateway:
         probing (or redirecting) at open time."""
         while True:
             try:
+                if self.enabled and self._probe_job["running"]:
+                    # Manual probe-all owns the group budget now.
+                    time.sleep(5)
+                    continue
                 if self.enabled and any(
                         g["clients"] for g in self.hub.stats()):
                     # Probing joins extra multicast groups; while a
@@ -1403,6 +1425,8 @@ class Gateway:
                 if self.enabled:
                     for _primary, cands in merge_channels(
                             self.operator.channels):
+                        if self._probe_job["running"]:
+                            break
                         if len(cands) < 2:
                             continue
                         for c in cands:
@@ -1412,8 +1436,8 @@ class Gateway:
                                 try:
                                     ok = probe_multicast(
                                         mcast[0], mcast[1],
-                                        self.hub.iface, seconds=1.5,
-                                        early_ok=20)["ok"]
+                                        self.hub.iface, seconds=1.2,
+                                        early_ok=3)["ok"]
                                 except Exception:
                                     ok = False
                             self._live_probe_cache[c["multicast"]] = \
@@ -1443,7 +1467,7 @@ class Gateway:
                         try:
                             ok = probe_multicast(
                                 mcast[0], mcast[1], self.hub.iface,
-                                seconds=1.5, early_ok=20)["ok"]
+                                seconds=1.2, early_ok=3)["ok"]
                         except Exception:
                             ok = False
                     self._live_probe_cache[c["multicast"]] = \
@@ -1655,7 +1679,20 @@ class Gateway:
             self._epg_lock.release()
 
     # -- probe all --------------------------------------------------------------
-    def start_probe_all(self, seconds=2.0):
+    # Concurrent with paced joins. Measured on the real line
+    # (2027-01-01): alive channels answer in ~0.06s, but rapid
+    # join/leave churn exhausts the operator's multicast slots
+    # (recently-left groups count for a few seconds), so unpaced
+    # probing reads many live channels as dead (104/187 at 6
+    # workers). Spacing joins 0.4s apart probed 47/48 correctly
+    # (only the genuinely dead CCTV-1 failed). Alive channels
+    # early-stop after a few TS packets.
+    PROBE_ALL_WORKERS = 4
+    PROBE_ALL_JOIN_PACE = 0.4
+    PROBE_ALL_TIMEOUT = 1.2
+    PROBE_ALL_EARLY_OK = 3
+
+    def start_probe_all(self, seconds=PROBE_ALL_TIMEOUT):
         if not self.enabled:
             return False
         if self._probe_job["running"]:
@@ -1666,24 +1703,55 @@ class Gateway:
             if c["multicast"] and c["multicast"] not in seen:
                 seen.add(c["multicast"])
                 targets.append((c["name"], c["multicast"]))
+        try:
+            timeout = float(seconds)
+        except (TypeError, ValueError):
+            timeout = self.PROBE_ALL_TIMEOUT
+        timeout = max(0.8, min(timeout, 1.5))
         self._probe_job = {"running": True, "done": 0,
-                           "total": len(targets), "results": {}}
+                           "total": len(targets), "results": {},
+                           "elapsed_s": None}
         iface = self.hub.iface
+        pace_lock = threading.Lock()
+        next_join = [0.0]
+
+        def probe_one(name, mcast):
+            addr, port = mcast.rsplit(":", 1)
+            with pace_lock:
+                wait = max(0.0, next_join[0] - time.time())
+                next_join[0] = max(next_join[0], time.time()) + \
+                    self.PROBE_ALL_JOIN_PACE
+            if wait:
+                time.sleep(wait)
+            try:
+                result = probe_multicast(
+                    addr, int(port), iface, timeout,
+                    early_ok=self.PROBE_ALL_EARLY_OK)
+            except Exception as ex:
+                result = {"addr": mcast, "ok": False, "error": str(ex)}
+            result["name"] = name
+            return mcast, result
 
         def work():
-            for name, mcast in targets:
-                addr, port = mcast.rsplit(":", 1)
-                try:
-                    result = probe_multicast(addr, int(port), iface, seconds)
-                except Exception as ex:
-                    result = {"addr": mcast, "ok": False, "error": str(ex)}
-                result["name"] = name
-                self._probe_job["results"][mcast] = result
-                self._probe_job["done"] += 1
+            started = time.time()
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self.PROBE_ALL_WORKERS) as pool:
+                futures = [pool.submit(probe_one, name, mcast)
+                           for name, mcast in targets]
+                for future in concurrent.futures.as_completed(futures):
+                    mcast, result = future.result()
+                    self._probe_job["results"][mcast] = result
+                    self._probe_job["done"] += 1
+            now = time.time()
+            for mcast, result in self._probe_job["results"].items():
+                self._live_probe_cache[mcast] = (
+                    now, bool(result.get("ok")))
+            self._probe_job["elapsed_s"] = round(now - started, 1)
             self._probe_job["running"] = False
             ok = sum(1 for r in self._probe_job["results"].values()
                      if r.get("ok"))
-            log("probe all done: %d/%d alive" % (ok, len(targets)))
+            log("probe all done: %d/%d alive in %.1fs"
+                % (ok, len(targets), self._probe_job["elapsed_s"]))
 
         threading.Thread(target=work, daemon=True).start()
         return True
@@ -1714,8 +1782,9 @@ class Gateway:
             "epg_age_s": int(time.time() - self._epg["at"])
                          if self._epg["at"] else None,
             "active_multicast": self.hub.stats(),
-            "probe_job": {k: self._probe_job[k]
-                          for k in ("running", "done", "total")},
+            "probe_job": {k: self._probe_job.get(k)
+                          for k in ("running", "done", "total",
+                                    "elapsed_s")},
         }
 
 
@@ -2800,6 +2869,7 @@ def make_handler(gateway):
                 return self._json(200, {
                     "running": job["running"], "done": job["done"],
                     "total": job["total"],
+                    "elapsed_s": job.get("elapsed_s"),
                     "results": list(job["results"].values())})
             if path == "/api/config":
                 out = {k: cfg.get(k, "") for k in DEFAULTS}
@@ -2884,7 +2954,7 @@ def make_handler(gateway):
         def _pump_coalesced(self, client_q, first, stall_timeout):
             # Batch ~64KB / 70ms like rtp2httpd instead of writing
             # every 1316B TS packet: per-packet wfile.write from
-            # Python starves the player and stutters (1.4.3 symbolic
+            # Python starves the player and stutters (1.4.2 symbolic
             # play forced this path even in rtp2httpd live mode).
             # Returns True on stall (no data for stall_timeout).
             try:
@@ -3063,7 +3133,7 @@ def make_handler(gateway):
                     return self._json(200, result)
                 if u.path == "/api/probe_all":
                     started = gateway.start_probe_all(
-                        float(body.get("seconds", 2)))
+                        float(body.get("seconds", 1.2)))
                     return self._json(200, {"started": started})
                 return self._send(404, "not found")
             except Exception as ex:
@@ -3188,8 +3258,13 @@ button.ghost{background:#e7edf4;color:#1450a0}
 button.small{padding:4px 10px;font-size:12px;margin:0}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:6px 8px;border-bottom:1px solid #e6ecf2;text-align:left}
+th.center,td.center{text-align:center}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
 .ok{color:#137333}.bad{color:#b3261e}.muted{color:#5a6b7c;font-size:12px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;
+background:#b6c2cf;vertical-align:middle}
+.dot.ok{background:#1e9e4a}.dot.bad{background:#d93025}
+tr.probe-bad{background:#fdecea;color:#b3261e}
 pre{background:#0f1b29;color:#cfe3f5;padding:12px;border-radius:8px;
 overflow:auto;font-size:12px;max-height:260px}
 a{color:#1450a0}
@@ -3239,8 +3314,8 @@ a{color:#1450a0}
 <button onclick="probeAll()">探测全部组播是否通</button>
 <span class="muted" id="probeinfo"></span>
 <div style="overflow:auto;max-height:520px"><table>
-<thead><tr><th>号</th><th>频道</th><th>分组</th><th>组播地址</th>
-<th>回看</th><th>探测</th></tr></thead><tbody id="channels"></tbody>
+<thead><tr><th>号</th><th class="center">状态</th><th>频道</th><th class="center">分组</th><th class="center">组播地址</th>
+<th class="center">回看</th><th class="center">探测</th></tr></thead><tbody id="channels"></tbody>
 </table></div></div>
 
 <div class="card"><h2>日志</h2><pre id="logs">加载中…</pre>
@@ -3324,27 +3399,48 @@ async function genToken(){const b=cfgBody();b.generate_token=true;
 async function doLogin(){try{await jpost('/api/login');
  await loadStatus();await loadChannels();alert('登录成功，频道/组播已更新');
  }catch(e){alert('登录失败：'+e.message)}}
+function setProbeDot(addr,ok){
+ document.querySelectorAll('.dot[data-mcast="'+addr+'"]').forEach(d=>{
+  d.className='dot '+(ok===null?'':ok?'ok':'bad');
+  d.title=ok===null?'未探测':ok?'通':'不通';
+  d.setAttribute('aria-label',d.title);
+  const tr=d.closest('tr');
+  if(tr)tr.classList.toggle('probe-bad',ok===false);});}
 async function loadChannels(){const rows=await jget('/api/channels');
  $('channels').innerHTML=rows.filter(c=>c.multicast).map(c=>
-  '<tr><td>'+c.number+'</td><td>'+c.name+'</td><td>'+c.group+
-  '</td><td class="mono">'+c.multicast+'</td><td>'+(c.timeshift?'✓':'')+
-  '</td><td><button class="small ghost" onclick="probeOne(this,\''+
-  c.multicast+'\')">探测</button> <span class="muted"></span></td></tr>').join('')}
+  '<tr><td>'+c.number+'</td><td class="center"><span class="dot" data-mcast="'+
+  c.multicast+'" title="未探测" aria-label="未探测"></span></td><td>'+
+  c.name+'</td><td class="center">'+c.group+
+  '</td><td class="mono center">'+c.multicast+'</td><td class="center">'+(c.timeshift?'✓':'')+
+  '</td><td class="center"><button class="small ghost" onclick="probeOne(this,\''+
+  c.multicast+'\')">探测</button> <span class="muted"></span></td></tr>').join('');
+ try{const j=await jget('/api/probe_all');
+  j.results.forEach(r=>setProbeDot(r.addr,r.ok));}catch(e){}
+ probeAll()}
 async function probeOne(btn,addr){const span=btn.nextElementSibling;
  span.textContent='探测中…';
  try{const r=await jpost('/api/probe',{addr:addr,seconds:3});
+  setProbeDot(addr,r.ok);
   span.innerHTML=r.ok?'<span class="ok">通 '+r.bitrate_mbps+' Mbps</span>'
    :'<span class="bad">无数据</span>';
- }catch(e){span.innerHTML='<span class="bad">'+e.message+'</span>'}}
+ }catch(e){setProbeDot(addr,false);
+  span.innerHTML='<span class="bad">'+e.message+'</span>'}}
 let probeTimer=null;
-async function probeAll(){await jpost('/api/probe_all',{seconds:2});
+async function pollProbe(){const j=await jget('/api/probe_all');
+ j.results.forEach(r=>setProbeDot(r.addr,r.ok));
+ if(!j.running&&j.total===0){$('probeinfo').textContent='';return j}
+ const ok=j.results.filter(r=>r.ok).length;
+ $('probeinfo').textContent='已探测 '+j.done+'/'+j.total+'，通 '+ok+' 个'+
+  (j.running?'':'（完成'+(j.elapsed_s!=null?'，用时 '+j.elapsed_s+' 秒':'')+'）');
+ if(!j.running)clearInterval(probeTimer);
+ return j}
+async function probeAll(){
+ try{await jpost('/api/probe_all',{seconds:1.2})}catch(e){}
  $('probeinfo').textContent='探测中…';
  clearInterval(probeTimer);
- probeTimer=setInterval(async()=>{const j=await jget('/api/probe_all');
-  const ok=j.results.filter(r=>r.ok).length;
-  $('probeinfo').textContent='已探测 '+j.done+'/'+j.total+'，通 '+ok+' 个'+
-   (j.running?'':'（完成）');
-  if(!j.running)clearInterval(probeTimer)},1500)}
+ const j=await pollProbe().catch(()=>null);
+ if(j&&j.running)probeTimer=setInterval(
+  ()=>pollProbe().catch(()=>{}),500)}
 async function loadLogs(){const rows=await jget('/api/logs');
  $('logs').textContent=rows.join('\n')||'暂无日志'}
 loadStatus();loadCfg();loadChannels();loadLogs();
