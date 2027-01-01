@@ -510,11 +510,14 @@ class TestGatewayIntegration(unittest.TestCase):
             {"channelName": "CCTV-1高清", "channelID": "id1",
              "channelURL": "igmp://239.3.1.129:8008",
              "userChannelID": "1", "timeShift": "1"}])
-        # Query-token subscription remains compatible, but generated
-        # EPG/catchup URLs carry the token in the path because APTV
-        # was observed dropping ?token= from external requests.
+        # Query-token subscription remains compatible and catchup
+        # URLs carry the token in the path, but EPG is public:
+        # x-tvg-url never carries the token.
         _s, playlist = self.get("/playlist.m3u?token=testtoken")
-        self.assertIn("/t/testtoken/epg.xml", playlist)
+        self.assertIn('x-tvg-url="http://127.0.0.1:%d/epg.xml"'
+                      % self.port, playlist)
+        self.assertNotIn("/t/testtoken/epg.xml", playlist)
+        self.assertNotIn("epg.xml?token=", playlist)
         self.assertIn("/t/testtoken/tv?ch=id1", playlist)
         self.assertNotIn("token=testtoken", playlist)
 
@@ -531,12 +534,85 @@ class TestGatewayIntegration(unittest.TestCase):
         _s, playlist = self.get("/t/testtoken/playlist.m3u")
         self.assertIn("/t/testtoken/tv?ch=id1", playlist)
 
+        # EPG alone is public: no token (and even a stale token
+        # left in a cached URL) still pulls it externally.
+        for path in ("/epg.xml", "/epg.xml?token=stale",
+                     "/t/wrong/epg.xml"):
+            status, _epg = self.get(path)
+            self.assertEqual(status, 200, path)
+
+    def test_symbolic_switch_drives_home_and_external_playlists(self):
+        self.gateway.operator.channels = m.normalize_channels([
+            {"channelName": "CCTV-1高清", "channelID": "id1",
+             "channelURL": "igmp://239.3.1.129:8008",
+             "userChannelID": "1", "timeShift": "1"}])
+        self.cfg["LIVE_MODE"] = "rtp2httpd"
+
+        # On: LAN/home and token/external channel URLs are /play/.
+        self.cfg["SYMBOLIC_PLAY"] = "1"
+        _s, home = self.get("/playlist.m3u")
+        self.assertIn(":%d/play/id1" % self.port, home)
+        self.assertNotIn(":5140/udp/", home)
+        _s, external = self.get("/t/testtoken/playlist.m3u")
+        self.assertIn("/t/testtoken/play/id1", external)
+        self.assertNotIn(":5140/udp/", external)
+
+        # Off: both go direct via rtp2httpd; token URLs still sync.
+        self.cfg["SYMBOLIC_PLAY"] = "0"
+        _s, home = self.get("/playlist.m3u")
+        self.assertIn(":5140/udp/239.3.1.129:8008", home)
+        self.assertNotIn("/play/id1", home)
+        _s, external = self.get("/playlist.m3u?token=testtoken")
+        self.assertIn(":5140/udp/239.3.1.129:8008", external)
+        self.assertIn('x-tvg-url="http://127.0.0.1:%d/epg.xml"'
+                      % self.port, external)
+        self.assertNotIn("/t/testtoken/epg.xml", external)
+        self.assertNotIn("/play/id1", external)
+
+        # Subscription rows carry no channel-address mode annotation.
+        _s, admin = self.get("/")
+        self.assertNotIn("lanmode", admin)
+        self.assertNotIn("extmode", admin)
+        self.assertNotIn("频道地址：/play/ 符号播放", admin)
+        self.assertNotIn("频道地址：rtp2httpd 直连", admin)
+        self.assertNotIn("频道地址：内置直连", admin)
+        self.assertIn("公网订阅", admin)
+        self.assertNotIn("外网订阅", admin)
+
+    def test_token_mode_dropdown_and_dynamic_urls(self):
+        self.assertEqual(m.DEFAULTS["TOKEN_MODE"], "content")
+        _s, admin = self.get("/")
+        self.assertIn('name="TOKEN_MODE"', admin)
+        self.assertIn('value="content"', admin)
+        self.assertIn('value="link"', admin)
+        self.assertIn("内容式（订阅 ?token=", admin)
+        self.assertIn("链接式（订阅 /t/令牌/playlist.m3u）", admin)
+        self.assertIn('id="tokennote"', admin)
+        self.assertIn("renderUrls({TOKEN_MODE:this.value})", admin)
+        self.assertIn("/playlist.m3u?token=", admin)
+        self.assertIn("/t/'+t+'/playlist.m3u", admin)
+        # EPG address on the admin page never carries a token,
+        # whichever token mode is selected.
+        self.assertIn("$('epgurl').textContent=base+'/epg.xml';", admin)
+        self.assertNotIn("/epg.xml?token=", admin)
+        self.assertNotIn("/t/'+t+'/epg.xml", admin)
+
     def test_admin_copy_fallback_for_http_lan(self):
         _s, admin = self.get("/")
         self.assertIn("copyText('exturl',this)", admin)
         self.assertIn("window.isSecureContext", admin)
         self.assertIn("document.execCommand('copy')", admin)
         self.assertIn("已复制", admin)
+
+    def test_luci_enabled_switch(self):
+        with open(os.path.join(
+                ROOT, "files/www/luci-static/resources/view"
+                "/iptv-gateway.js")) as f:
+            js = f.read()
+        self.assertIn("启用 ENABLED", js)
+        self.assertIn("body.ENABLED = enabledInput.checked ? '1' : '0'", js)
+        self.assertNotIn("body.ENABLED = '1'", js)
+        self.assertIn("已停用", js)
 
     def test_enabled_checkbox_disables_streams_but_keeps_admin(self):
         _s, admin = self.get("/")

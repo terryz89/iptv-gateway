@@ -68,6 +68,7 @@ DEFAULTS = {
     "PORT": "7090",
     # access control
     "TOKEN": "",                    # external access token (generate one!)
+    "TOKEN_MODE": "content",        # content=?token= subscription | link=/t/<token>/ subscription
     "ADMIN_USER": "admin",          # web admin username for external login
     "ADMIN_PASS": "",               # web admin password for external
                                     # login; empty = external admin off
@@ -129,6 +130,8 @@ def load_config(path=None):
                 cfg[k.strip()] = v.strip().strip('"').strip("'")
     except FileNotFoundError:
         pass
+    if cfg.get("TOKEN_MODE") not in ("content", "link"):
+        cfg["TOKEN_MODE"] = "content"
     return cfg
 
 
@@ -345,7 +348,7 @@ button{width:100%;padding:10px;border:0;border-radius:8px;background:#7ac142;
 color:#fff;font-size:15px;cursor:pointer}#msg{color:#c0392b;min-height:20px;
 font-size:14px}</style></head>
 <body><div class="card"><h1>IPTV Gateway</h1>
-<p>首次使用，请设置管理账号和密码。设置后可从外网登录管理页。</p>
+<p>首次使用，请设置管理账号和密码。设置后可公网使用登录管理页。</p>
 <form id="f"><input type="text" id="user" placeholder="账号" value="admin"
 autocomplete="username" autofocus>
 <input type="password" id="pw" placeholder="密码（至少 6 位）"
@@ -1313,8 +1316,17 @@ class Gateway:
         cfg = self.cfg
         port = cfg_int(cfg, "PORT", 7090)
         prefix = token_path_prefix(token)
-        epg_url = "http://%s:%d%s/epg.xml" % (host, port, prefix)
+        # EPG is intentionally public: never embed the stream token
+        # in x-tvg-url, in either content or link token mode.
+        epg_url = "http://%s:%d/epg.xml" % (host, port)
         lines = ['#EXTM3U x-tvg-url="%s"' % epg_url]
+        if symbolic is None:
+            # The SYMBOLIC_PLAY switch drives the channel URLs in
+            # both the LAN (home) and token (external) subscriptions:
+            # on -> /play/<key> symbolic URLs with failover, off ->
+            # direct URLs (rtp2httpd when LIVE_MODE=rtp2httpd).
+            # Explicit ?symbolic=1/0 still overrides per request.
+            symbolic = cfg.get("SYMBOLIC_PLAY") == "1"
         if cfg.get("MERGE_CHANNELS") == "1":
             entries = merge_channels(self.channels())
         else:
@@ -1337,12 +1349,6 @@ class Gateway:
                 '#EXTINF:-1 tvg-id="%s" tvg-name="%s"%s quality="%s" group-title="%s"%s,%s'
                 % (primary["epg_name"], primary["epg_name"], logo_attr,
                    quality_label(display), primary["group"], catch, display))
-            if symbolic is None:
-                # Symbolic /play/ forces the Python relay; LAN clients
-                # go direct via rtp2httpd (smoother), only external
-                # token clients get symbolic + failover. Explicit
-                # ?symbolic=1/0 still overrides.
-                symbolic = cfg.get("SYMBOLIC_PLAY") == "1" and bool(token)
             if symbolic:
                 lines.append("http://%s:%d%s/play/%s" % (
                     host, port, prefix,
@@ -2701,7 +2707,8 @@ def make_handler(gateway):
             path, path_token_ok, path_token_present = split_token_path(
                 u.path, cfg.get("TOKEN") or "")
             try:
-                if path_token_present and not path_token_ok:
+                if path_token_present and not path_token_ok \
+                        and path != "/epg.xml":
                     return self._send(403, "forbidden: token required")
                 if path in ("/", "/admin"):
                     if path_token_present:
@@ -2757,7 +2764,12 @@ def make_handler(gateway):
                         path.startswith(("/udp/", "/rtp/", "/play/", "/logo/")):
                     if not gateway.enabled:
                         return self._send(503, "iptv-gateway is disabled")
-                    if not self._stream_authorized(q, path_token_ok):
+                    # EPG is public by design (user decision
+                    # 2027-01-01): external clients may pull
+                    # /epg.xml without a token.  All other stream
+                    # endpoints keep token authorization.
+                    if path != "/epg.xml" and \
+                            not self._stream_authorized(q, path_token_ok):
                         return self._send(403, "forbidden: token required")
                     return self._stream_get(path, q, path_token_ok)
                 return self._send(404, "not found")
@@ -2791,7 +2803,7 @@ def make_handler(gateway):
                     "results": list(job["results"].values())})
             if path == "/api/config":
                 out = {k: cfg.get(k, "") for k in DEFAULTS}
-                out["TOKEN_MODE"] = cfg.get("TOKEN_MODE") or "link"
+                out["TOKEN_MODE"] = cfg.get("TOKEN_MODE") or "content"
                 out["PASS"] = ""            # never echo the password
                 out["pass_set"] = bool(cfg.get("PASS"))
                 out["ADMIN_PASS"] = ""
@@ -3109,6 +3121,8 @@ def make_handler(gateway):
                     if key in ("ENABLED", "MERGE_CHANNELS", "SYMBOLIC_PLAY"):
                         value = "1" if value.lower() in (
                             "1", "true", "yes", "on") else "0"
+                    if key == "TOKEN_MODE" and value not in ("content", "link"):
+                        value = "content"
                     cfg[key] = value
             if body.get("generate_token"):
                 cfg["TOKEN"] = secrets.token_hex(16)
@@ -3116,13 +3130,17 @@ def make_handler(gateway):
             changed = {k for k in set(old) | set(cfg)
                        if str(old.get(k, "")) != str(cfg.get(k, ""))}
             # Token-only changes apply hot: cfg is read per request,
-            # so the old token dies and new subscription/channel/EPG
+            # so the old token dies and new subscription/channel
             # URLs carry the new token immediately, no restart.
+            # (EPG URLs never carry a token.)
             hot = changed <= {"TOKEN", "TOKEN_MODE", "SYMBOLIC_PLAY"}
             log("config saved via web UI")
             self._json(200, {"ok": True, "restarting": not hot,
                              "TOKEN": cfg.get("TOKEN") or "",
-                             "TOKEN_MODE": cfg.get("TOKEN_MODE") or "link",
+                             "TOKEN_MODE": cfg.get("TOKEN_MODE") or "content",
+                             "ENABLED": cfg.get("ENABLED") or "1",
+                             "SYMBOLIC_PLAY": cfg.get("SYMBOLIC_PLAY") or "0",
+                             "LIVE_MODE": cfg.get("LIVE_MODE") or "builtin",
                              "PORT": cfg.get("PORT") or "7090"})
             if hot:
                 return
@@ -3187,19 +3205,20 @@ a{color:#1450a0}
 <div class="card"><h2>订阅地址（填到 APTV 等播放器）</h2>
 <p>家里用：<span class="mono" id="lanurl"></span>
 <button class="small ghost" onclick="copyText('lanurl',this)">复制</button></p>
-<p>出门用（把局域网 IP 换成 DDNS 域名）：<span class="mono" id="exturl"></span>
+<p>公网订阅（把局域网 IP 换成 DDNS 域名）：<span class="mono" id="exturl"></span>
 <button class="small ghost" onclick="copyText('exturl',this)">复制</button></p>
 <p>纯组播列表：<span class="mono" id="mcasturl"></span>
 <button class="small ghost" onclick="copyText('mcasturl',this)">复制</button></p>
 <p>节目单 EPG：<span class="mono" id="epgurl"></span>
 <button class="small ghost" onclick="copyText('epgurl',this)">复制</button></p>
-<p class="muted">外网地址把令牌放在路径里（<span class="mono">/t/令牌/playlist.m3u</span>），
-避免 APTV 丢掉 <span class="mono">?token=</span> 查询参数；带令牌的地址等于钥匙，
-不要公开分享。在家不要用 DDNS 域名版（绕公网回程会被挡）。</p></div>
+<p class="muted" id="tokennote"></p></div>
 
 <div class="card"><h2>设置</h2><form id="cfgform" onsubmit="return saveCfg(event)">
 <p><label class="checklabel"><input type="checkbox" name="MERGE_CHANNELS" value="1">合并高清/标清同名频道（4K 单独列；优先高清，不通自动降级）</label></p>
-<p><label class="checklabel"><input type="checkbox" name="SYMBOLIC_PLAY" value="1">符号播放地址 /play/（隐藏组播地址，播放中无数据自动切源）</label></p>
+<p><label class="checklabel"><input type="checkbox" name="SYMBOLIC_PLAY" value="1">符号播放（公网订阅频道地址联动；隐藏组播地址，播放中无数据自动切源）</label></p>
+<div><label>Token 方式</label>
+<select name="TOKEN_MODE" onchange="renderUrls({TOKEN_MODE:this.value})"><option value="content">内容式（订阅 ?token=，频道地址带 /t/令牌/）</option>
+<option value="link">链接式（订阅 /t/令牌/playlist.m3u）</option></select></div>
 <div class="row">
 <div><label>直播模式（builtin=内置组播转单播 / rtp2httpd=借道，带 FCC 快换台）</label>
 <select name="LIVE_MODE"><option value="builtin">builtin 内置</option>
@@ -3269,7 +3288,7 @@ async function loadStatus(){
   $('opname').innerHTML=s.operator?' -- <img src="/operator-name.png" alt="" style="height:1.02em;vertical-align:-0.12em">':'';
   $('statusline').textContent='版本 '+s.version+' · 上游接口 '+s.upstream_iface+
    '（'+(s.upstream_ip||'无地址')+'）· 直播 '+s.live_mode+' · 回看 '+
-   s.catchup_mode+' · 令牌 '+(s.token_set?'已设置':'未设置，外网将被拒绝')+
+   s.catchup_mode+' · 令牌 '+(s.token_set?'已设置':'未设置，公网使用将被拒绝')+
    (s.last_error?' · 最近错误：'+s.last_error:'');
   renderUrls({PORT:s.port});
  }catch(e){$('statusline').textContent='状态读取失败：'+e.message}
@@ -3280,8 +3299,14 @@ function renderUrls(c){lastCfg=Object.assign({},lastCfg,c||{});
  const t=lastCfg.TOKEN?encodeURIComponent(lastCfg.TOKEN):'';
  $('lanurl').textContent=base+'/playlist.m3u';
  $('mcasturl').textContent=base+'/multicast.m3u';
- $('epgurl').textContent=t?(lastCfg.TOKEN_MODE==='content'?base+'/epg.xml?token='+t:base+'/t/'+t+'/epg.xml'):base+'/epg.xml';
- $('exturl').textContent=t?(lastCfg.TOKEN_MODE==='content'?base+'/playlist.m3u?token='+t:base+'/t/'+t+'/playlist.m3u'):'未设置令牌';}
+ const tm=lastCfg.TOKEN_MODE==='link'?'link':'content';
+ const sel=document.querySelector('select[name=TOKEN_MODE]');
+ if(sel&&document.activeElement!==sel)sel.value=tm;
+ $('epgurl').textContent=base+'/epg.xml';
+ $('exturl').textContent=t?(tm==='content'?base+'/playlist.m3u?token='+t:base+'/t/'+t+'/playlist.m3u'):'未设置令牌';
+ $('tokennote').textContent=tm==='content'
+  ?'内容式：订阅 ?token=，频道地址带 /t/令牌/；带令牌的地址等于钥匙，不要公开分享。在家不要用 DDNS 域名版（绕公网回程会被挡）。'
+  :'链接式：订阅链接带令牌（/t/令牌/playlist.m3u），避免播放器丢掉 ?token= 查询参数；带令牌的地址等于钥匙，不要公开分享。在家不要用 DDNS 域名版（绕公网回程会被挡）。';}
 async function loadCfg(){const c=await jget('/api/config');
  const f=$('cfgform');for(const k in c){if(f.elements[k])f.elements[k].value=c[k]||''}
  f.elements.MERGE_CHANNELS.checked=c.MERGE_CHANNELS!=='0';f.elements.SYMBOLIC_PLAY.checked=c.SYMBOLIC_PLAY==='1';
@@ -3323,7 +3348,7 @@ async function probeAll(){await jpost('/api/probe_all',{seconds:2});
 async function loadLogs(){const rows=await jget('/api/logs');
  $('logs').textContent=rows.join('\n')||'暂无日志'}
 loadStatus();loadCfg();loadChannels();loadLogs();
-setInterval(()=>jget('/api/config').then(renderUrls).catch(()=>{}),5000);
+setInterval(()=>{const sel=document.querySelector('select[name=TOKEN_MODE]');if(sel&&document.activeElement===sel)return;jget('/api/config').then(renderUrls).catch(()=>{})},5000);
 </script></body></html>
 """
 
@@ -3413,7 +3438,7 @@ def cli_setup(cfg):
         cfg["PASS"] = password
     if not cfg.get("TOKEN"):
         cfg["TOKEN"] = secrets.token_hex(16)
-        print("已生成外网访问令牌（在 Web 管理页可查看/更换）")
+        print("已生成公网使用令牌（在 Web 管理页可查看/更换）")
     save_config(cfg)
     print("已保存到 %s（chmod 600）" % CONFIG_PATH)
     print("启动服务：/etc/init.d/iptv-gateway enable && /etc/init.d/iptv-gateway restart")

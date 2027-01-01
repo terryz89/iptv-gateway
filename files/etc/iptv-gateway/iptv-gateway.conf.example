@@ -27,6 +27,8 @@ ADMIN_PASS=
 MERGE_CHANNELS=1
 TOKEN=
 LAN_EXEMPT=1
+# Token 方式：content=内容式（订阅 ?token=） link=链接式（订阅 /t/令牌/playlist.m3u）
+TOKEN_MODE=content
 
 # 直播/回看模式：builtin=内置组播转单播/RTSP 中继；
 # rtp2httpd=借道已有 rtp2httpd（直播带 FCC 快换台）

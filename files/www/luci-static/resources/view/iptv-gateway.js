@@ -34,9 +34,9 @@ var FIELDS = [
 	[ 'UPSTREAM_IFACE', '光猫侧接口 UPSTREAM_IFACE' ],
 	[ 'STB_IP', '机顶盒侧 IP STB_IP（留空自动取上游接口地址）' ],
 	[ 'PORT', '服务端口 PORT' ],
-	[ 'TOKEN', '外网访问令牌 TOKEN' ],
-	[ 'ADMIN_USER', '管理账号 ADMIN_USER（外网登录管理页）' ],
-	[ 'ADMIN_PASS', '管理密码 ADMIN_PASS（外网登录管理页，留空不修改）' ]
+	[ 'TOKEN', '公网使用令牌 TOKEN' ],
+	[ 'ADMIN_USER', '管理账号 ADMIN_USER（公网使用登录管理页）' ],
+	[ 'ADMIN_PASS', '管理密码 ADMIN_PASS（公网使用登录管理页，留空不修改）' ]
 ];
 
 return view.extend({
@@ -61,6 +61,13 @@ return view.extend({
 		});
 
 		var logoImg = null;
+		var enabledInput = E('input', { 'type': 'checkbox', 'checked': 'checked' });
+		var enabledDirty = false;
+		enabledInput.addEventListener('change', function() { enabledDirty = true; });
+		var enabledRow = E('div', { 'class': 'cbi-value' }, [
+			E('label', { 'class': 'cbi-value-title' }, [ '启用 ENABLED' ]),
+			E('div', { 'class': 'cbi-value-field' }, [ enabledInput ])
+		]);
 
 		var lastCfg = {};
 		function updateSub(c) {
@@ -70,9 +77,9 @@ return view.extend({
 			var lan = document.getElementById('iptv-lan-sub');
 			var ext = document.getElementById('iptv-ext-sub');
 			if (lan) lan.textContent = '家里订阅：' + base +
-				'/playlist.m3u · 节目单：' + base + '/epg.xml';
+				'/playlist.m3u' + ' · 节目单：' + base + '/epg.xml';
 			if (ext) ext.textContent =
-				'出门订阅（把主机名换成 DDNS 域名）：' + (lastCfg.TOKEN_MODE === 'content'
+				'公网订阅（把主机名换成 DDNS 域名）：' + (lastCfg.TOKEN_MODE === 'content'
 					? base + '/playlist.m3u?token=' +
 						(lastCfg.TOKEN ? encodeURIComponent(lastCfg.TOKEN) : '<令牌>')
 					: base + '/t/' +
@@ -83,7 +90,7 @@ return view.extend({
 				inputs.TOKEN.value = lastCfg.TOKEN || '';
 		}
 		function withMode(c) {
-			return Object.assign({}, c, { TOKEN_MODE: c.TOKEN_MODE || 'link' });
+			return Object.assign({}, c, { TOKEN_MODE: c.TOKEN_MODE || 'content' });
 		}
 
 		function refresh(attempt) {
@@ -96,7 +103,7 @@ return view.extend({
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
 				statusBox.appendChild(E('p', {}, [
 					
-					(s.logged_in ? '已登录' : '未登录') +
+					(s.enabled === false ? '已停用' : (s.logged_in ? '已登录' : '未登录')) +
 					' · 频道 ' + s.channels +
 					' · 组播频道 ' + s.multicast_channels +
 					' · 回看频道 ' + s.catchup_channels +
@@ -111,6 +118,8 @@ return view.extend({
 				statusBox.appendChild(E('p', { 'id': 'iptv-lan-sub' }, []));
 				statusBox.appendChild(E('p', { 'id': 'iptv-ext-sub' }, []));
 				updateSub(withMode(c));
+				if (!enabledDirty)
+					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
 				FIELDS.forEach(function(f) {
 					if (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') {
 						inputs[f[0]].value = '';
@@ -137,7 +146,7 @@ return view.extend({
 		function collect() {
 			var body = {};
 			Object.keys(inputs).forEach(function(k) { body[k] = inputs[k].value; });
-			body.ENABLED = '1';
+			body.ENABLED = enabledInput.checked ? '1' : '0';
 			body.MERGE_CHANNELS = '1';
 			return body;
 		}
@@ -161,7 +170,7 @@ return view.extend({
 			statusBox,
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ _('账号配置') ])
-			].concat(formRows)),
+			].concat([ enabledRow ]).concat(formRows)),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
 				'项目地址：',
 				E('a', { 'href': 'https://github.com/terryz89/iptv-gateway', 'target': '_blank', 'rel': 'noopener' }, [ 'https://github.com/terryz89/iptv-gateway' ])
@@ -171,6 +180,7 @@ return view.extend({
 					'class': 'btn cbi-button cbi-button-apply',
 					'click': function() {
 						apiPost('/api/config', collect()).then(function(r) {
+							enabledDirty = false;
 							updateSub(r);
 							ui.addNotification(null, E('p', r.restarting
 								? '已保存，服务正在重启；订阅地址已按新令牌更新。'
@@ -192,8 +202,8 @@ return view.extend({
 						apiPost('/api/config', b).then(function(r) {
 							updateSub(r);
 							ui.addNotification(null, E('p', r.restarting
-								? '新令牌已生成，服务正在重启；出门订阅地址已换新令牌。'
-								: '新令牌已生成并立即生效；出门订阅地址已换新令牌。'), 'info');
+								? '新令牌已生成，服务正在重启；公网订阅地址已换新令牌。'
+								: '新令牌已生成并立即生效；公网订阅地址已换新令牌。'), 'info');
 							setTimeout(refresh, r.restarting ? 4000 : 1000);
 						}).catch(function(e) {
 							ui.addNotification(null, E('p', '生成失败：' + e.message), 'error');
@@ -228,6 +238,8 @@ return view.extend({
 			}
 			apiGet('/api/config').then(function(c) {
 				updateSub(withMode(c));
+				if (!enabledDirty)
+					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
 			}).catch(function() {});
 		}, 5000);
 		return page;
