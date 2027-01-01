@@ -309,9 +309,9 @@ async function probeOne(btn,addr){const span=btn.nextElementSibling;
  }catch(e){applyProbe(addr,false);probeMap[addr]=false;recountProbeDots();span.innerHTML=''}}
 let probeStart=0,probeSeq=0,probeGen=0;const probeMap={};
 async function probeAll(force){
- // Page open (force=false): cached results for 4h, no probing
- // while playing -- unless no cached data at all (after restart),
- // then auto-probe even while playing. Manual: always re-probe.
+ // Page open/refresh (force=false): any cached results are
+ // shown as-is, never re-probed; only no cached data at all
+ // (after restart) auto-probes. Manual: always re-probe.
  // Progress arrives incrementally through the merged poll.
  try{await jpost('/api/probe_all',{seconds:1.2,force:!!force})}catch(e){}
  if(force){probeStart=Date.now();$('probeinfo').textContent='探测中…'}

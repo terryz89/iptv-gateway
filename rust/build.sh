@@ -136,9 +136,9 @@ done
 # 组播 rtp2httpd 策略：没人看立即退组不留空闲，环 LRU 3 复用
 grep -q 'rtp2httpd policy: no viewers' src/main.rs || { echo "Multicast immediate-leave policy missing"; exit 1; }
 grep -q 'elapsed()>Duration::from_secs(20)' src/main.rs && { echo "Multicast still retains idle groups 20s"; exit 1; }
-# 无探测缓存数据特例：自动测不管播放；有缓存仍避让播放
-grep -q 'fn probe_auto_allowed' src/main.rs || { echo "No-cache auto-probe special case missing"; exit 1; }
-grep -q 'probe_auto_no_cache_probes_even_while_playing' src/main.rs || { echo "No-cache auto-probe test missing"; exit 1; }
+# 有探测缓存不重测：打开/刷新只显示缓存；无缓存才自动测（不管播放）
+grep -q 'fn probe_auto_allowed(has_cache:bool)->bool{ !has_cache }' src/main.rs || { echo "Cached-probe no-retest gate missing"; exit 1; }
+grep -q 'probe_auto_only_when_no_cache' src/main.rs || { echo "No-cache auto-probe test missing"; exit 1; }
 # 探测缓存 4 小时（全量探测与合并选线共用同一常量）
 grep -q 'PROBE_CACHE_SECS: u64 = 4\*60\*60' src/main.rs || { echo "Probe cache is not 4h"; exit 1; }
 grep -q 'Duration::from_secs(1800)' src/main.rs && { echo "Probe cache still 30min somewhere"; exit 1; }

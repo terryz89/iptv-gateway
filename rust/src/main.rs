@@ -1542,14 +1542,12 @@ struct Gateway{
     epg:Mutex<(u64,String,u64)>, epg_refreshing:AtomicBool,
     probe_job:Mutex<(bool,u64,u64,Vec<Value>,Option<Instant>,u64,u64)>, live_probe:Mutex<HashMap<String,(Instant,bool)>>,
 }
-// Auto-probe (page open) gate: fresh cache -> no; no cached
-// data at all -> yes even while playing (special case); stale
-// cache -> only when nothing is playing.
-fn probe_auto_allowed(has_cache:bool,cache_fresh:bool,active_streams:usize)->bool{
-    if cache_fresh{return false;}
-    if !has_cache{return true;}
-    active_streams==0
-}
+// Auto-probe (page open) gate: any cached probe data -> no,
+// however old and whether or not something is playing; page
+// open/refresh just shows the cache. Only no cached data at
+// all (e.g. after restart) auto-probes, even while playing.
+// Manual probe (force=true) always re-probes.
+fn probe_auto_allowed(has_cache:bool)->bool{ !has_cache }
 impl Gateway{
     fn new(cfg:Cfg)->Result<Arc<Self>,String>{
         let operator=make_operator(&cfg)?;
@@ -1835,26 +1833,19 @@ impl Gateway{
         let _=std::fs::write(self.data_path("epg.xml"),xml);
         log(&format!("epg built: {} programmes",programmes));
     }
-    // force=false (page open): serve the cached run for 4h and
-    // never compete with playback; force=true (manual button)
-    // always re-probes. Special case: no cached probe data at
-    // all in memory (e.g. after restart) auto-probes even while
-    // playing, otherwise the channel status stays 0/0 until the
-    // user stops playback or clicks manually. With any cached
-    // data, playback avoidance still applies. Results land in
-    // live_probe too, shared with merged-line selection.
+    // force=false (page open/refresh): if any cached probe data
+    // exists in memory, never re-probe -- just show the cache,
+    // however old. Only no cached data at all (e.g. after
+    // restart) auto-probes, even while playing, otherwise the
+    // channel status stays 0/0 until the user clicks manually.
+    // force=true (manual button) always re-probes. Results land
+    // in live_probe too, shared with merged-line selection.
     fn start_probe_all(self:&Arc<Self>,_seconds:f64,force:bool)->bool{
         if !self.enabled(){return false;}
         {
             let mut job=self.probe_job.lock().unwrap();
             if job.0{return false;}
-            if !force{
-                let has_cache=!job.3.is_empty();
-                let cache_fresh=has_cache&&job.4.map(|fin|
-                    fin.elapsed()<Duration::from_secs(PROBE_CACHE_SECS)).unwrap_or(false);
-                if !probe_auto_allowed(has_cache,cache_fresh,
-                    ACTIVE_STREAMS.load(Ordering::SeqCst)){return false;}
-            }
+            if !force&&!probe_auto_allowed(!job.3.is_empty()){return false;}
             let mut seen=HashSet::new(); let mut targets=Vec::new();
             for c in self.channels(false){
                 if !c.multicast.is_empty()&&seen.insert(c.multicast.clone()){ targets.push((c.name,c.multicast)); }
@@ -2996,13 +2987,9 @@ mod ring_tests{
         cur.pos=100000; cur.sync_pos();
     }
     #[test]
-    fn probe_auto_no_cache_probes_even_while_playing(){
-        assert!(probe_auto_allowed(false,false,2)); // no data: special case
-        assert!(probe_auto_allowed(false,false,0));
-        assert!(!probe_auto_allowed(true,true,0)); // fresh cache
-        assert!(!probe_auto_allowed(true,true,2));
-        assert!(!probe_auto_allowed(true,false,1)); // stale cache: avoid playback
-        assert!(probe_auto_allowed(true,false,0));
+    fn probe_auto_only_when_no_cache(){
+        assert!(probe_auto_allowed(false)); // no data: auto-probe
+        assert!(!probe_auto_allowed(true)); // any cache: never re-probe on open
     }
     #[test]
     fn rtsp_batch_coalesces_packets(){
