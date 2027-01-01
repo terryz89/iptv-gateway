@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Gateway 登录</title>
+<style>body{font-family:system-ui,sans-serif;background:#f2f4f7;display:flex;
+align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;border:1px solid #dfe3e8;border-radius:12px;
+padding:28px;width:min(340px,90vw)}h1{font-size:20px;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccd2d9;
+border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;border:0;
+border-radius:8px;background:#7ac142;color:#fff;font-size:15px;cursor:pointer}
+#msg{color:#c0392b;min-height:20px;font-size:14px}</style></head>
+<body><div class="card"><h1>IPTV Gateway</h1>
+<form id="f"><input type="text" id="user" placeholder="账号"
+autocomplete="username" autofocus>
+<input type="password" id="pw" placeholder="密码"
+autocomplete="current-password" autofocus>
+<button type="submit">登录</button><p id="msg"></p></form></div>
+<script>
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+const r=await fetch('/api/admin_login',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({username:document.getElementById('user').value,
+password:document.getElementById('pw').value})});
+if(r.ok){location.reload()}else{
+document.getElementById('msg').textContent='账号或密码错误，或未设置管理密码。'}};
+</script></body></html>

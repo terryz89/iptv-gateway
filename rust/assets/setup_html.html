@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Gateway 首次设置</title>
+<style>body{font-family:system-ui,sans-serif;background:#f2f4f7;display:flex;
+align-items:center;justify-content:center;min-height:100vh;margin:0}
+.card{background:#fff;border:1px solid #dfe3e8;border-radius:12px;
+padding:28px;width:min(340px,90vw)}h1{font-size:20px;margin:0 0 8px}
+p{color:#5a6b7c;font-size:14px}input{width:100%;box-sizing:border-box;
+padding:10px;border:1px solid #ccd2d9;border-radius:8px;margin-bottom:12px}
+button{width:100%;padding:10px;border:0;border-radius:8px;background:#7ac142;
+color:#fff;font-size:15px;cursor:pointer}#msg{color:#c0392b;min-height:20px;
+font-size:14px}</style></head>
+<body><div class="card"><h1>IPTV Gateway</h1>
+<p>首次使用，请设置管理账号和密码。设置后可从公网登录管理页。</p>
+<form id="f"><input type="text" id="user" placeholder="账号" value="admin"
+autocomplete="username" autofocus>
+<input type="password" id="pw" placeholder="密码（至少 6 位）"
+autocomplete="new-password">
+<input type="password" id="pw2" placeholder="再次输入密码"
+autocomplete="new-password">
+<button type="submit">设置并进入</button><p id="msg"></p></form></div>
+<script>
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();
+const pw=document.getElementById('pw').value;
+const msg=document.getElementById('msg');
+if(pw.length<6){msg.textContent='密码至少 6 位。';return}
+if(pw!==document.getElementById('pw2').value){
+msg.textContent='两次输入的密码不一致。';return}
+const r=await fetch('/api/admin_setup',{method:'POST',
+headers:{'Content-Type':'application/json'},
+body:JSON.stringify({username:document.getElementById('user').value,
+password:pw})});
+if(r.ok){location.reload()}else{
+msg.textContent='设置失败：'+await r.text()}};
+</script></body></html>

@@ -1,0 +1,7 @@
+#!/bin/sh
+# musl linker: prefer OpenWrt SDK gcc, fall back to musl-gcc/cc
+for c in "$HOME"/workspace/openwrt-build/openwrt-sdk-*/staging_dir/toolchain-*/bin/x86_64-openwrt-linux-gcc; do
+  [ -x "$c" ] && exec "$c" "$@"
+done
+command -v x86_64-linux-musl-gcc >/dev/null && exec x86_64-linux-musl-gcc "$@"
+exec cc "$@"

@@ -50,7 +50,7 @@ import urllib.request
 import xml.sax.saxutils as saxutils
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 SO_BINDTODEVICE = 25
 
 DEFAULTS = {
@@ -2884,7 +2884,7 @@ def make_handler(gateway):
         def _pump_coalesced(self, client_q, first, stall_timeout):
             # Batch ~64KB / 70ms like rtp2httpd instead of writing
             # every 1316B TS packet: per-packet wfile.write from
-            # Python starves the player and stutters (1.4.2 symbolic
+            # Python starves the player and stutters (1.4.3 symbolic
             # play forced this path even in rtp2httpd live mode).
             # Returns True on stall (no data for stall_timeout).
             try:

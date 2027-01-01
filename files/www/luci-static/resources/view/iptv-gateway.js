@@ -27,16 +27,57 @@ function apiPost(path, body) {
 }
 
 var FIELDS = [
-	[ 'USERID', '业务账号 USERID（形如 01-xxxxxxxxxxx-01）' ],
-	[ 'PASS', '业务密码 PASS（留空表示不修改）' ],
+	[ 'USERID', '业务账号 USERID' ],
+	[ 'PASS', '业务密码 PASS（留空不修改）' ],
 	[ 'STBID', '机顶盒 STBID' ],
 	[ 'MAC', '机顶盒 MAC' ],
 	[ 'UPSTREAM_IFACE', '光猫侧接口 UPSTREAM_IFACE' ],
-	[ 'STB_IP', '机顶盒侧 IP STB_IP（留空自动取上游接口地址）' ],
+	[ 'STB_IP', '机顶盒 IP STB_IP（留空自动）' ],
 	[ 'PORT', '服务端口 PORT' ],
-	[ 'TOKEN', '公网使用令牌 TOKEN' ],
-	[ 'ADMIN_USER', '管理账号 ADMIN_USER（公网使用登录管理页）' ],
-	[ 'ADMIN_PASS', '管理密码 ADMIN_PASS（公网使用登录管理页，留空不修改）' ]
+	[ 'TOKEN', '公网令牌 TOKEN' ],
+	[ 'ADMIN_USER', '管理账号 ADMIN_USER' ],
+	[ 'ADMIN_PASS', '管理密码 ADMIN_PASS（留空不修改）' ]
+];
+
+/* 组播/FCC/RTSP 网口选择在 LuCI 页（Web 设置页不再显示）；
+ * 空值 = 跟随 UPSTREAM_IFACE。 */
+var IFACE_FIELDS = [
+	[ 'MCAST_IFACE', '组播 MCAST_IFACE' ],
+	[ 'FCC_IFACE', 'FCC FCC_IFACE' ],
+	[ 'RTSP_IFACE', 'RTSP RTSP_IFACE' ]
+];
+
+/* 全部设置项在 LuCI 账号配置（Web 页只留状态/订阅/探测/日志）；
+ * kb=true 的字段界面按 KB 显示、保存时换算回字节。 */
+var SETTING_FIELDS = [
+	{ key: 'MERGE_CHANNELS', type: 'checkbox',
+	  label: '合并高清/标清（4K 单独列）' },
+	{ key: 'TOKEN_MODE', type: 'select', label: 'Token 方式',
+	  options: [ [ 'content', '内容式（订阅 ?token=，频道地址带令牌）' ],
+	             [ 'link', '链接式（订阅链接 /t/令牌/playlist.m3u）' ] ] },
+	{ key: 'SYMBOLIC_PLAY', type: 'checkbox',
+	  label: '符号播放路径' },
+	{ key: 'LIVE_MODE', type: 'select',
+	  label: '直播模式',
+	  options: [ [ 'builtin', 'builtin 内置' ], [ 'rtp2httpd', 'rtp2httpd' ] ] },
+	{ key: 'CATCHUP_MODE', type: 'select',
+	  label: '回看模式',
+	  options: [ [ 'builtin', 'builtin 内置' ], [ 'rtp2httpd', 'rtp2httpd' ] ] },
+	{ key: 'ZEROCOPY', type: 'checkbox',
+	  label: '零拷贝发送' },
+	{ key: 'MAX_CLIENTS', type: 'number', min: 0, max: 1000,
+	  label: '最大并发 maxclients（0=不限）' },
+	{ key: 'WORKERS', type: 'number', min: 1, max: 64,
+	  label: '工作线程 workers' },
+	{ key: 'UDP_RCVBUF_SIZE', type: 'number', kb: true, min: 64, max: 65536,
+	  label: '组播接收缓冲 udp_rcvbuf_size（KB）' },
+	{ key: 'BUFFER_POOL_MAX_SIZE', type: 'number', kb: true, min: 0, max: 65536,
+	  label: '共享环形缓冲 buffer_pool_max_size（KB/频道）' },
+	{ key: 'MCAST_REJOIN_INTERVAL', type: 'number', min: 0, max: 86400,
+	  label: '组播重加入间隔（秒，0=关）' },
+	{ key: 'LOG_LEVEL', type: 'select', label: '日志级别 log_level',
+	  options: [ [ 'error', 'error' ], [ 'warn', 'warn' ],
+	             [ 'info', 'info' ], [ 'debug', 'debug' ] ] }
 ];
 
 return view.extend({
@@ -60,13 +101,91 @@ return view.extend({
 			]);
 		});
 
+		var ifaceSelects = {};
+		var ifaceDirty = {};
+		var ifaceRows = IFACE_FIELDS.map(function(f) {
+			var sel = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%' }, [
+				E('option', { 'value': '' }, [ '跟随 UPSTREAM_IFACE' ])
+			]);
+			sel.addEventListener('change', function() { ifaceDirty[f[0]] = true; });
+			ifaceSelects[f[0]] = sel;
+			return E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, [ f[1] ]),
+				E('div', { 'class': 'cbi-value-field' }, [ sel ])
+			]);
+		});
+		function fillIfaces(c) {
+			IFACE_FIELDS.forEach(function(f) {
+				var sel = ifaceSelects[f[0]];
+				if (ifaceDirty[f[0]] || document.activeElement === sel) return;
+				var cur = c[f[0]] || '';
+				var names = c._interfaces || [];
+				sel.innerHTML = '';
+				sel.appendChild(E('option', { 'value': '' }, [ '跟随 UPSTREAM_IFACE' ]));
+				names.forEach(function(n) {
+					sel.appendChild(E('option', { 'value': n }, [ n ]));
+				});
+				if (cur && names.indexOf(cur) < 0)
+					sel.appendChild(E('option', { 'value': cur }, [ cur ]));
+				sel.value = cur;
+			});
+		}
+
+		var settingInputs = {};
+		var settingDirty = {};
+		var checkRows = [];
+		var otherRows = [];
+		SETTING_FIELDS.forEach(function(f) {
+			var input;
+			if (f.type === 'checkbox') {
+				input = E('input', { 'type': 'checkbox' });
+			} else if (f.type === 'select') {
+				input = E('select', { 'class': 'cbi-input-select', 'style': 'width:100%' },
+					f.options.map(function(o) {
+						return E('option', { 'value': o[0] }, [ o[1] ]);
+					}));
+			} else {
+				input = E('input', {
+					'type': 'number', 'class': 'cbi-input-text', 'style': 'width:100%',
+					'min': f.min, 'max': f.max, 'step': 1
+				});
+			}
+			input.addEventListener('change', function() { settingDirty[f.key] = true; });
+			input.addEventListener('input', function() { settingDirty[f.key] = true; });
+			settingInputs[f.key] = input;
+			if (f.type === 'checkbox') {
+				checkRows.push(E('label', { 'class': 'iptv-check-label' }, [ input, E('span', {}, [ f.label ]) ]));
+			} else {
+				otherRows.push(E('div', { 'class': 'cbi-value' }, [
+					E('label', { 'class': 'cbi-value-title' }, [ f.label ]),
+					E('div', { 'class': 'cbi-value-field' }, [ input ])
+				]));
+			}
+		});
+		var switchBox = E('div', { 'class': 'iptv-switchbox' }, [
+			E('div', { 'class': 'iptv-switch-grid' }, checkRows)
+		]);
+		function fillSettings(c) {
+			SETTING_FIELDS.forEach(function(f) {
+				var input = settingInputs[f.key];
+				if (settingDirty[f.key] || document.activeElement === input) return;
+				var v = c[f.key];
+				if (f.type === 'checkbox') {
+					input.checked = String(v == null ? '1' : v) !== '0';
+				} else if (f.kb) {
+					input.value = String(Math.round((parseFloat(v) || 0) / 1024));
+				} else {
+					input.value = v == null ? '' : v;
+				}
+			});
+		}
+
 		var logoImg = null;
 		var enabledInput = E('input', { 'type': 'checkbox', 'checked': 'checked' });
 		var enabledDirty = false;
 		enabledInput.addEventListener('change', function() { enabledDirty = true; });
-		var enabledRow = E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title' }, [ '启用 ENABLED' ]),
-			E('div', { 'class': 'cbi-value-field' }, [ enabledInput ])
+		var enabledRow = E('div', { 'class': 'cbi-value iptv-check' }, [
+			E('label', { 'class': 'iptv-check-label' }, [ enabledInput, E('span', {}, [ '启用 ENABLED' ]) ])
 		]);
 
 		var lastCfg = {};
@@ -118,6 +237,8 @@ return view.extend({
 				statusBox.appendChild(E('p', { 'id': 'iptv-lan-sub' }, []));
 				statusBox.appendChild(E('p', { 'id': 'iptv-ext-sub' }, []));
 				updateSub(withMode(c));
+				fillIfaces(c);
+				fillSettings(c);
 				if (!enabledDirty)
 					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
 				FIELDS.forEach(function(f) {
@@ -146,12 +267,37 @@ return view.extend({
 		function collect() {
 			var body = {};
 			Object.keys(inputs).forEach(function(k) { body[k] = inputs[k].value; });
+			IFACE_FIELDS.forEach(function(f) { body[f[0]] = ifaceSelects[f[0]].value; });
 			body.ENABLED = enabledInput.checked ? '1' : '0';
-			body.MERGE_CHANNELS = '1';
+			SETTING_FIELDS.forEach(function(f) {
+				var input = settingInputs[f.key];
+				if (f.type === 'checkbox')
+					body[f.key] = input.checked ? '1' : '0';
+				else if (f.kb)
+					body[f.key] = String(Math.round((parseFloat(input.value) || 0) * 1024));
+				else
+					body[f.key] = input.value;
+			});
 			return body;
 		}
 
 		var page = E('div', {}, [
+			E('style', {}, [
+				'.iptv-cols{display:flex;gap:1.2em;align-items:stretch;flex-wrap:wrap}' +
+				'.iptv-col{flex:1 1 26em;min-width:min(26em,100%);box-sizing:border-box;margin:0}' +
+				'.iptv-col h3{margin:0 0 .4em;padding-bottom:.55em;line-height:1.35;height:1.35em;box-sizing:content-box}' +
+				'.iptv-col .cbi-value{display:block;padding:.5em 0;margin:0;box-sizing:border-box}' +
+				'.iptv-col .cbi-value-title{float:none;width:auto;text-align:left;padding:0;margin:0 0 .35em;line-height:1.35;height:1.35em;font-size:.94em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+				'.iptv-col .cbi-value-field{margin-left:0;width:100%}' +
+				'.iptv-col input[type="text"],.iptv-col input[type="password"],' +
+				'.iptv-col input[type="number"],.iptv-col select{box-sizing:border-box;width:100%;max-width:100%;height:2.4em;line-height:1.4;padding:.35em .65em;font:inherit}' +
+				'.iptv-col .iptv-check{display:flex;align-items:center;height:3.4em;min-height:0;padding:.5em 0;box-sizing:border-box}' +
+				'.iptv-check-label{display:flex;align-items:center;gap:.55em;cursor:pointer;line-height:1.35;font-size:.94em;margin:0}' +
+				'.iptv-check-label input[type="checkbox"]{flex:0 0 auto;width:1.15em;height:1.15em;margin:0;cursor:pointer}' +
+				'.iptv-switchbox{border:0;padding:0;margin:0;background:none;height:3.4em;box-sizing:border-box;display:flex;align-items:center}' +
+				'.iptv-switch-grid{display:flex;justify-content:space-between;align-items:center;gap:1em;width:100%;white-space:nowrap}' +
+				'@media(max-width:34em){.iptv-switch-grid{flex-wrap:wrap;white-space:normal}.iptv-switchbox{height:auto;padding:.5em 0}}'
+			]),
 			E('h2', {}, [ 'IPTV Gateway' ]),
 			E('div', { 'style': 'display:flex;align-items:center;margin:1em 0' }, [
 				E('a', {
@@ -168,9 +314,15 @@ return view.extend({
 				}))
 			]),
 			statusBox,
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('账号配置') ])
-			].concat([ enabledRow ]).concat(formRows)),
+			E('div', { 'class': 'iptv-cols' }, [
+				E('div', { 'class': 'cbi-section iptv-col' }, [
+					E('h3', {}, [ _('账号配置') ])
+				].concat([ enabledRow ])
+					.concat(formRows.slice(0, 5)).concat(ifaceRows).concat(formRows.slice(5))),
+				E('div', { 'class': 'cbi-section iptv-col' }, [
+					E('h3', {}, [ _('软件设置') ])
+				].concat([ switchBox ]).concat(otherRows))
+			]),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
 				'项目地址：',
 				E('a', { 'href': 'https://github.com/terryz89/iptv-gateway', 'target': '_blank', 'rel': 'noopener' }, [ 'https://github.com/terryz89/iptv-gateway' ])
@@ -181,6 +333,8 @@ return view.extend({
 					'click': function() {
 						apiPost('/api/config', collect()).then(function(r) {
 							enabledDirty = false;
+							ifaceDirty = {};
+							settingDirty = {};
 							updateSub(r);
 							ui.addNotification(null, E('p', r.restarting
 								? '已保存，服务正在重启；订阅地址已按新令牌更新。'
@@ -200,6 +354,8 @@ return view.extend({
 							.map(function(x) { return x.toString(16).padStart(2, '0'); }).join('');
 						inputs.TOKEN.value = b.TOKEN;
 						apiPost('/api/config', b).then(function(r) {
+							ifaceDirty = {};
+							settingDirty = {};
 							updateSub(r);
 							ui.addNotification(null, E('p', r.restarting
 								? '新令牌已生成，服务正在重启；公网订阅地址已换新令牌。'
@@ -238,6 +394,8 @@ return view.extend({
 			}
 			apiGet('/api/config').then(function(c) {
 				updateSub(withMode(c));
+				fillIfaces(c);
+				fillSettings(c);
 				if (!enabledDirty)
 					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
 			}).catch(function() {});

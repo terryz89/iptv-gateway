@@ -158,3 +158,10 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
   频道地址联动（开走符号播放容错、关直连 rtp2httpd）；Token 方式
   内容式/链接式可选，公网订阅地址随选择联动；节目单 EPG 地址不带
   token；LuCI 账号配置恢复启用开关；界面用语统一为公网订阅/公网使用。
+
+- v1.4.3（2027-01-01）：本版使用新语言 **Rust** 重新编译重写
+  （源码在 `rust/`），不再依赖 Python，安装包为 Rust 单二进制。参考 msd_lite 的共享环形
+  缓冲 + 预缓存 + sendfile 零拷贝转发；LuCI 账号配置/软件设置两栏，
+  Web 页含频道状态红绿点、连接队列与丢包、工作进程统计；符号播放
+  路径独立选项，Token 方式可选内容式/链接式，EPG 免 token。
+  目前北京联通适用，其他地区和运营商未测试。
