@@ -214,3 +214,10 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
   与直播订阅（`unicast.m3u`，运营商签名 RTSP 直播地址，
   签名过期后刷新订阅重新获取），内网/公网各一份；项目
   地址改为 GitHub 图标加版本号链接。
+
+## 打赏支持
+
+为了更好地推进项目发展，维护良好的开源环境，欢迎打赏支持。
+您的支持将用于项目持续维护与功能完善，感谢每一份心意。
+
+<img src="assets/alipay.png" alt="支付宝收款码" width="260">
