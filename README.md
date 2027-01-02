@@ -227,3 +227,9 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
 1. 用途限制：本项目的代码、文档及相关资源仅限用于个人学习、技术交流与研究，严禁用于任何形式的商业用途（包括但不限于售卖、商用部署、商业推广等）。
 2. 合规要求：使用者在使用本项目时，须严格遵守所在国家或地区的法律法规。
 3. 责任豁免：因违反上述规定或滥用本项目而产生的一切法律后果及经济纠纷，均由使用者自行承担，项目作者不承担任何连带责任。
+
+## Disclaimer
+
+1. Restrictions on Use: The code, documentation, and related resources of this project are intended solely for personal learning, technical exchange, and research. Any form of commercial use is strictly prohibited, including but not limited to selling, commercial deployment, and commercial promotion.
+2. Compliance: Users must strictly comply with the laws and regulations of their country or region when using this project.
+3. Limitation of Liability: Any legal consequences or economic disputes arising from violation of the above provisions or misuse of this project shall be borne solely by the user. The project author assumes no joint or related liability.
