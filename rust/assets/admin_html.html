@@ -3,6 +3,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>IPTV Gateway</title>
 <style>
+.ghlink{transition:color .15s}.ghlink:hover{color:#000!important}
 body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
 margin:0;background:linear-gradient(180deg,#eef1f8,#f4f6f8 320px);color:#1c2733}
 header{background:#1450a0;color:#fff;padding:14px 18px}
@@ -30,7 +31,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:6px 8px;border-bottom:1px solid #e6ecf2;text-align:left}
 th.center,td.center{text-align:center}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:#c3ccd6;vertical-align:middle}
-.dot.ok{background:#1e9e4a}.dot.bad{background:#d93025}
+.dot.ok{background:#1e9e4a}.dot.bad{background:#d93025}.dot.na{opacity:.35}
 tr.badrow td{background:#fdecea;color:#b3261e}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
 .ok{color:#137333}.bad{color:#b3261e}.muted{color:#5a6b7c;font-size:12px}
@@ -39,11 +40,23 @@ overflow:auto;font-size:12px;max-height:260px}
 a{color:#1450a0}
 
 
-.subrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
-border:1px solid #e6ecf2;border-radius:10px;padding:9px 12px;margin:8px 0;background:#fbfcfe}
-.subrow .sublab{flex:none;font-weight:600;color:#33475e;font-size:13px;min-width:118px}
-.subrow .mono{flex:1;min-width:220px;font-size:13px}
+.subrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:56px;box-sizing:border-box;
+border:1px solid #d9e2ee;border-radius:12px;padding:14px 18px;margin:12px 0;background:#fbfcfe}
+.subrow .sublab{flex:none;font-weight:700;color:#16222e;font-size:15px;min-width:118px}
+.subrow .mono{flex:1;min-width:220px;font-size:14px}
 .subrow button{margin:0}
+.subgroup{display:flex;align-items:stretch;border:1px solid #d9e2ee;border-radius:12px;
+margin:12px 0;background:#fbfcfe;overflow:hidden;height:126px;box-sizing:border-box}
+.subgroup-head{flex:none;width:168px;display:flex;align-items:center;justify-content:center;
+font-weight:700;color:#16222e;font-size:17px;border-right:1px solid #d9e2ee;padding:12px 8px;box-sizing:border-box}
+.subgroup-rows{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;padding:0 18px 0 14px}
+.subline{flex:1;display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:0;box-sizing:border-box}
+.subgroup-rows .subline+.subline{border-top:1px solid #e3ebf4}
+.subline .sublab{flex:none;font-weight:700;color:#16222e;font-size:15px;min-width:84px}
+.subline .mono{flex:1;min-width:220px;font-size:14px}
+.subline button{margin:0}
+@media(max-width:640px){.subgroup{height:auto}.subgroup-head{width:104px;font-size:16px;padding:14px 6px}
+.subgroup-rows{padding:6px 18px 6px 12px}.subline{gap:10px;padding:8px 0}.subline .mono{min-width:160px}}
 .tokennote{display:grid;grid-template-columns:1fr 1fr;column-gap:28px;box-sizing:border-box;margin:14px 2px 2px;padding:8px 12px 8px 14px;color:#7c8a99;
 font-size:11.5px;line-height:1.65;background:#f7f9fc;
 border-left:3px solid #d3dde8;border-radius:0 8px 8px 0}
@@ -151,19 +164,31 @@ justify-content:space-between;gap:8px;font-size:12px;color:#5a6b7c}
 <p>直播组播获取 + 回看签名 + 节目单，一个服务搞定</p></header>
 <main>
 <div class="card"><h2>订阅地址（填到 APTV 等播放器）</h2>
-<div class="subrow"><span class="sublab">内网订阅</span><span class="mono" id="lanurl"></span>
-<button class="small ghost" onclick="copyText('lanurl',this)">复制</button></div>
-<div class="subrow"><span class="sublab">公网订阅</span><span class="mono" id="exturl"></span>
-<button class="small ghost" onclick="copyText('exturl',this)">复制</button></div>
-<div class="subrow"><span class="sublab">纯组播列表</span><span class="mono" id="mcasturl"></span>
-<button class="small ghost" onclick="copyText('mcasturl',this)">复制</button></div>
+<div class="subgroup"><div class="subgroup-head">内网订阅</div><div class="subgroup-rows">
+<div class="subline"><span class="sublab">网关订阅</span><span class="mono" id="langwurl"></span>
+<button class="small ghost" onclick="copyText('langwurl',this)">复制</button></div>
+<div class="subline"><span class="sublab">组播订阅</span><span class="mono" id="lanmcasturl"></span>
+<button class="small ghost" onclick="copyText('lanmcasturl',this)">复制</button></div>
+<div class="subline"><span class="sublab">直播订阅</span><span class="mono" id="lanuniurl"></span>
+<button class="small ghost" onclick="copyText('lanuniurl',this)">复制</button></div>
+</div></div>
+<div class="subgroup"><div class="subgroup-head">公网订阅</div><div class="subgroup-rows">
+<div class="subline"><span class="sublab">网关订阅</span><span class="mono" id="extgwurl"></span>
+<button class="small ghost" onclick="copyText('extgwurl',this)">复制</button></div>
+<div class="subline"><span class="sublab">组播订阅</span><span class="mono" id="extmcasturl"></span>
+<button class="small ghost" onclick="copyText('extmcasturl',this)">复制</button></div>
+<div class="subline"><span class="sublab">直播订阅</span><span class="mono" id="extuniurl"></span>
+<button class="small ghost" onclick="copyText('extuniurl',this)">复制</button></div>
+</div></div>
 <div class="subrow"><span class="sublab">节目单 EPG</span><span class="mono" id="epgurl"></span>
 <button class="small ghost" onclick="copyText('epgurl',this)">复制</button></div>
 <div class="tokennote">
 <div class="tnrow"><span class="tnlab">Token 方式</span><span class="tntxt">只管令牌位置：内容式订阅 <span class="mono">?token=</span>；链接式订阅链接带 <span class="mono">/t/令牌/</span>。</span></div>
 <div class="tnrow"><span class="tnlab">符号播放路径</span><span class="tntxt">LuCI 设置里的独立开关，与 Token 方式无关，家里无令牌订阅也能单独用。</span></div>
 <div class="tnrow"><span class="tnlab">公网订阅</span><span class="tntxt">把局域网 IP 换成 DDNS 域名；在家不要用 DDNS 域名版。</span></div>
+<div class="tnrow"><span class="tnlab">直播订阅</span><span class="tntxt">运营商签名 RTSP 直播地址，签名会过期，播放器刷新订阅重新获取；首次生成约半分钟。</span></div>
 <div class="tnrow"><span class="tnlab">注意</span><span class="tntxt">带令牌的地址等于钥匙，不要公开分享。</span></div>
+<div class="tnrow"><span class="tnlab">网关订阅</span><span class="tntxt">组播优先，无流自动切单播（闭眼选它）。</span></div>
 </div></div>
 
 <div class="status-hero">
@@ -188,12 +213,13 @@ justify-content:space-between;gap:8px;font-size:12px;color:#5a6b7c}
 
 <div class="workcard"><div class="cardhead"><h2>工作进程统计</h2></div>
 <div class="workers" id="gwworkers"></div></div>
+<div style="margin:0.5em 0 1em 0.2em"><a class="ghlink" href="https://github.com/terryz89/iptv-gateway" target="_blank" rel="noopener" title="项目地址" style="display:inline-flex;align-items:center;gap:6px;color:#666;text-decoration:none;font-size:13px"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span id="ghver">v—</span></a></div>
 
 <div class="card">
-<button onclick="probeAll(true)">探测全部组播是否通</button>
+<button onclick="probeAll(true)">探测全部组播/直播是否通</button>
 <span class="muted" id="probeinfo"></span>
 <div class="tablewrap" style="max-height:560px"><table>
-<thead><tr><th>号</th><th class="center">状态</th><th>频道</th><th class="center">分组</th><th class="center">组播地址</th>
+<thead><tr><th>号</th><th class="center">组播状态</th><th class="center">直播状态</th><th>频道</th><th class="center">分组</th><th class="center">组播地址</th>
 <th class="center">回看</th><th class="center">探测</th></tr></thead><tbody id="channels"></tbody>
 </table></div></div>
 
@@ -238,15 +264,32 @@ function renderProbeCounts(){
  if(r)r.textContent=probeBad==null?'—':probeBad;
 }
 function recountProbeDots(){
- // Counts come from probeMap (cached results included), not just
- // the dots currently in the DOM: on refresh the first poll can
- // land before the channel rows render, and DOM counting then
- // wiped the cached green/red counts back to a partial/zero.
- const vals=Object.values(probeMap);
- if(vals.length){probeOk=vals.filter(Boolean).length;
-  probeBad=vals.length-probeOk;}
- else{probeOk=document.querySelectorAll('#channels .dot.ok').length;
-  probeBad=document.querySelectorAll('#channels .dot.bad').length;}
+ // Channel status: ANY source alive = green (组播 or 直播/单播);
+ // red only when every source the channel has is dead. Counts
+ // come from probeMap/uniMap (cached results included), not just
+ // DOM dots: on refresh the first poll can land before rows
+ // render, and DOM counting wiped cached counts to partial/zero.
+ // Row dataset.uni says whether the channel has a unicast source
+ // at all; without rows yet, a missing uni result counts as
+ // pending (not red) so CCTV-1-style channels don't flash red.
+ const rows=document.querySelectorAll('#channels tr[data-addr]');
+ let ok=0,bad=0,seen=false;
+ if(rows.length){
+  // Rows are the denominator: counts always mirror the dots,
+  // even mid-probe (green+red < total until every channel is
+  // decided). Keeping the previous run's numbers while dots
+  // reset/re-probe made stats disagree with the display.
+  seen=true;
+  rows.forEach(tr=>{const a=tr.dataset.addr;
+   if(probeMap[a]===true||uniMap[a]===true)ok++;
+   else if(probeMap[a]===false&&(uniMap[a]===false||tr.dataset.uni!=='1'))bad++});
+ }else{
+  const addrs=new Set([...Object.keys(probeMap),...Object.keys(uniMap)]);
+  addrs.forEach(a=>{seen=true;
+   if(probeMap[a]===true||uniMap[a]===true)ok++;
+   else if(probeMap[a]===false&&uniMap[a]===false)bad++});
+ }
+ if(seen){probeOk=ok;probeBad=bad}
  renderProbeCounts();
 }
 async function loadStatus(){
@@ -259,6 +302,7 @@ async function loadStatus(){
   $('stats').innerHTML=items.map(x=>'<div class="stat"><b>'+x[0]+
    '</b><span>'+x[1]+'</span></div>').join('');
   renderProbeCounts();
+  if(s.version)$('ghver').textContent='v'+s.version;
   $('opname').innerHTML=s.operator?' -- <img src="/operator-name.png" alt="" style="height:1.02em;vertical-align:-0.12em">':'';
   renderUrls({PORT:s.port});
  }catch(e){$('stats').innerHTML='<div class="stat"><b>读取失败</b><span>'+e.message+'</span></div>'}
@@ -267,12 +311,16 @@ let lastCfg={};
 function renderUrls(c){
  lastCfg=Object.assign({},lastCfg,c||{});
  const base=location.protocol+'//'+location.hostname+':'+(lastCfg.PORT||7090);
- $('lanurl').textContent=base+'/playlist.m3u';
- $('mcasturl').textContent=base+'/multicast.m3u';
+ $('langwurl').textContent=base+'/playlist.m3u';
+ $('lanmcasturl').textContent=base+'/multicast.m3u';
+ $('lanuniurl').textContent=base+'/unicast.m3u';
  $('epgurl').textContent=base+'/epg.xml';
- $('exturl').textContent=!lastCfg.TOKEN?'未设置令牌':(lastCfg.TOKEN_MODE==='link'
-  ?base+'/t/'+encodeURIComponent(lastCfg.TOKEN)+'/playlist.m3u'
-  :base+'/playlist.m3u?token='+encodeURIComponent(lastCfg.TOKEN));
+ const extUrl=f=>!lastCfg.TOKEN?'未设置令牌':(lastCfg.TOKEN_MODE==='link'
+  ?base+'/t/'+encodeURIComponent(lastCfg.TOKEN)+'/'+f
+  :base+'/'+f+'?token='+encodeURIComponent(lastCfg.TOKEN));
+ $('extgwurl').textContent=extUrl('playlist.m3u');
+ $('extmcasturl').textContent=extUrl('multicast.m3u');
+ $('extuniurl').textContent=extUrl('unicast.m3u');
 }
 let lastCfgJson='';
 function applyCfg(c){
@@ -286,28 +334,38 @@ async function doLogin(){try{await jpost('/api/login');
  }catch(e){alert('登录失败：'+e.message)}}
 async function loadChannels(){const rows=await jget('/api/channels');
  $('channels').innerHTML=rows.filter(c=>c.multicast).map(c=>
-  '<tr data-addr="'+c.multicast+'"><td>'+c.number+
-  '</td><td class="center"><span class="dot"></span></td><td>'+c.name+
+  '<tr data-addr="'+c.multicast+'" data-uni="'+(c.timeshift&&c.id?1:0)+'"><td>'+c.number+
+  '</td><td class="center"><span class="dot dot-mcast"></span></td>'+
+  '<td class="center">'+(c.timeshift&&c.id?'<span class="dot dot-uni"></span>'
+  :'<span class="muted" title="无单播直播源">—</span>')+'</td><td>'+c.name+
   '</td><td class="center">'+c.group+
   '</td><td class="mono center">'+c.multicast+'</td><td class="center">'+(c.timeshift?'✓':'')+
   '</td><td class="center"><button class="small ghost" onclick="probeOne(this,\''+
-  c.multicast+'\')">探测</button> <span class="muted"></span></td></tr>').join('');
+  c.multicast+'\',\''+(c.timeshift?c.id:'')+'\')">探测</button> <span class="muted"></span></td></tr>').join('');
  // Re-apply cached probe results that arrived before rows existed
- for(const a in probeMap)applyProbe(a,probeMap[a]);
+ for(const a in probeMap)applyProbe(a,probeMap[a],'mcast');
+ for(const a in uniMap)applyProbe(a,uniMap[a],'uni');
  recountProbeDots()}
-function applyProbe(addr,ok){
+function applyProbe(addr,ok,kind){
  const tr=document.querySelector('tr[data-addr="'+addr+'"]');if(!tr)return;
- const dot=tr.querySelector('.dot');
- dot.className='dot '+(ok?'ok':'bad');
- tr.classList.toggle('badrow',!ok);
+ const dot=tr.querySelector(kind==='uni'?'.dot-uni':'.dot-mcast');
+ if(dot)dot.className='dot '+(kind==='uni'?'dot-uni':'dot-mcast')+' '+(ok?'ok':'bad');
+ // Red row only when the channel is unwatchable: multicast dead
+ // and unicast dead/absent. Multicast dead + unicast alive (the
+ // CCTV-1 case) stays normal -- it plays via 单播备用.
+ const m=probeMap[addr],u=uniMap[addr];
+ tr.classList.toggle('badrow',m===false&&u!==true&&(u===false||tr.dataset.uni!=='1'));
 }
-async function probeOne(btn,addr){const span=btn.nextElementSibling;
+async function probeOne(btn,addr,id){const span=btn.nextElementSibling;
  span.textContent='探测中…';
- try{const r=await jpost('/api/probe',{addr:addr,seconds:3});
-  applyProbe(addr,!!r.ok);probeMap[addr]=!!r.ok;recountProbeDots();
-  span.innerHTML=r.ok?'<span class="ok">'+r.bitrate_mbps+' Mbps</span>':'';
- }catch(e){applyProbe(addr,false);probeMap[addr]=false;recountProbeDots();span.innerHTML=''}}
-let probeStart=0,probeSeq=0,probeGen=0;const probeMap={};
+ try{const r=await jpost('/api/probe',{addr:addr,seconds:3,id:id||''});
+  probeMap[addr]=!!r.ok;applyProbe(addr,!!r.ok,'mcast');
+  if(r.uni_ok!=null){uniMap[addr]=!!r.uni_ok;applyProbe(addr,!!r.uni_ok,'uni')}
+  recountProbeDots();
+  span.innerHTML=(r.ok?'<span class="ok">组播 '+r.bitrate_mbps+' Mbps</span>':'<span class="bad">组播不通</span>')+
+   (r.uni_ok==null?'':(r.uni_ok?' <span class="ok">直播通</span>':' <span class="bad">直播不通</span>'));
+ }catch(e){probeMap[addr]=false;applyProbe(addr,false,'mcast');recountProbeDots();span.innerHTML=''}}
+let probeStart=0,probeSeq=0,probeGen=0;const probeMap={},uniMap={};
 async function probeAll(force){
  // Page open/refresh (force=false): any cached results are
  // shown as-is, never re-probed; only no cached data at all
@@ -320,18 +378,32 @@ async function probeAll(force){
 function applyProbeStatus(j){
  if(!j)return;
  if(j.generation!==probeGen){probeGen=j.generation;probeSeq=0;
-  for(const k in probeMap)delete probeMap[k]}
- for(const r of j.results){applyProbe(r.addr,!!r.ok);probeMap[r.addr]=!!r.ok;
+  for(const k in probeMap)delete probeMap[k];
+  for(const k in uniMap)delete uniMap[k];
+  // New run: reset dots/rows too, or last run's colours stay on
+  // screen while counts restart from zero. No-unicast cells are
+  // a dash (no dot), untouched.
+  document.querySelectorAll('#channels tr[data-addr]').forEach(tr=>{
+   tr.classList.remove('badrow');
+   tr.querySelectorAll('.dot-mcast,.dot-uni').forEach(d=>
+    d.className='dot '+(d.classList.contains('dot-uni')?'dot-uni':'dot-mcast'))})}
+ for(const r of j.results){
+  if(r.kind==='uni'){uniMap[r.addr]=!!r.ok;applyProbe(r.addr,!!r.ok,'uni')}
+  else{probeMap[r.addr]=!!r.ok;applyProbe(r.addr,!!r.ok,'mcast')}
   if(r._seq>probeSeq)probeSeq=r._seq}
  if(j.seq>probeSeq&&!j.running)probeSeq=j.seq;
  recountProbeDots();
  const ok=Object.values(probeMap).filter(Boolean).length;
+ const mN=Object.keys(probeMap).length;
+ const uOk=Object.values(uniMap).filter(Boolean).length;
+ const uN=Object.keys(uniMap).length;
+ const both='组播通 '+ok+'/'+mN+'，直播通 '+uOk+'/'+uN;
  if(j.running){
   if(!probeStart)probeStart=Date.now();
-  $('probeinfo').textContent='探测中 '+j.done+'/'+j.total+'，通 '+ok+' 个';
+  $('probeinfo').textContent='探测中 '+j.done+'/'+j.total+'，'+both;
  }else if(j.total){
   const secs=probeStart?Math.round((Date.now()-probeStart)/1000):0;
-  $('probeinfo').textContent='已探测 '+j.done+'/'+j.total+'，通 '+ok+' 个'+
+  $('probeinfo').textContent='已探测 '+j.done+'/'+j.total+'，'+both+
    (j.cached_age_s!=null&&j.cached_age_s>5?'（缓存 '+(j.cached_age_s>=3600?(j.cached_age_s/3600).toFixed(1)+' 小时前':Math.round(j.cached_age_s/60)+' 分钟前')+'）':
     (secs?'（完成，用时 '+secs+' 秒）':''));
   probeStart=0;

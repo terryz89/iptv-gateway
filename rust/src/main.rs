@@ -922,10 +922,20 @@ impl Operator{
             json!({"STBID":self.cfg.get("STBID").cloned().unwrap_or_default(),"UserID":self.cfg.get("USERID").cloned().unwrap_or_default()}),
             &[("Authorization",&token)])?; Ok(())
     }
-    fn signed_url(&self,channel_id:&str)->Result<String,String>{
-        if let Some((u,t))=self.signed.lock().unwrap().get(channel_id){ if t.elapsed()<Duration::from_secs(240){return Ok(u.clone());} }
+    fn signed_url_cached(&self,channel_id:&str)->Option<String>{
+        match self.signed.lock().unwrap().get(channel_id){
+            Some((u,t)) if t.elapsed()<Duration::from_secs(240)=>Some(u.clone()), _=>None }
+    }
+    fn signed_url(&self,channel_id:&str)->Result<String,String>{ self.signed_url_inner(channel_id,true) }
+    // Export/subscription generation walks every channel: a forced
+    // re-login per failing channel would kick the STB repeatedly,
+    // so bulk callers use the no-force variant and re-login once.
+    fn signed_url_noforce(&self,channel_id:&str)->Result<String,String>{ self.signed_url_inner(channel_id,false) }
+    fn signed_url_inner(&self,channel_id:&str,force_retry:bool)->Result<String,String>{
+        if let Some(u)=self.signed_url_cached(channel_id){return Ok(u);}
         let mut last=String::new();
         for attempt in 0..2{
+            if attempt==1&&!force_retry{break;}
             let token=self.ensure_login(attempt==1)?;
             match self.post(&format!("{}/EPG/jsp/getPlayURL4UIOS.jsp",self.cfg.get("UIOS_SRV").cloned().unwrap_or_default()),
                 json!({"ContentType":"live","ContentID":channel_id}),&[("Authorization",&token)]){
@@ -1619,6 +1629,8 @@ trait OperatorAdapter: Send + Sync {
     fn ensure_login(&self, force: bool) -> Result<String, String>;
     fn heartbeat(&self) -> Result<(), String>;
     fn signed_url(&self, channel_id: &str) -> Result<String, String>;
+    fn signed_url_cached(&self, _channel_id: &str) -> Option<String> { None }
+    fn signed_url_noforce(&self, channel_id: &str) -> Result<String, String> { self.signed_url(channel_id) }
     fn fetch_schedule(&self, cid: &str, day: &str) -> Result<Vec<Value>, String>;
     fn channels(&self) -> Vec<Channel>;
     fn set_channels(&self, ch: Vec<Channel>);
@@ -1632,6 +1644,8 @@ impl OperatorAdapter for Operator {
     fn ensure_login(&self, force: bool) -> Result<String, String> { Operator::ensure_login(self, force) }
     fn heartbeat(&self) -> Result<(), String> { Operator::heartbeat(self) }
     fn signed_url(&self, channel_id: &str) -> Result<String, String> { Operator::signed_url(self, channel_id) }
+    fn signed_url_cached(&self, channel_id: &str) -> Option<String> { Operator::signed_url_cached(self, channel_id) }
+    fn signed_url_noforce(&self, channel_id: &str) -> Result<String, String> { Operator::signed_url_noforce(self, channel_id) }
     fn fetch_schedule(&self, cid: &str, day: &str) -> Result<Vec<Value>, String> { Operator::fetch_schedule(self, cid, day) }
     fn channels(&self) -> Vec<Channel> { self.channels.lock().unwrap().clone() }
     fn set_channels(&self, ch: Vec<Channel>) { *self.channels.lock().unwrap() = ch; }
@@ -1655,6 +1669,7 @@ struct Gateway{
     epg:Mutex<(u64,String,u64)>, epg_refreshing:AtomicBool,
     probe_job:Mutex<(bool,u64,u64,Vec<Value>,Option<Instant>,u64,u64)>, live_probe:Mutex<HashMap<String,(Instant,bool)>>,
     backup:Mutex<Vec<Channel>>, backup_meta:Mutex<(String,u64)>, // (source desc, updated_at)
+    unicast_cache:Mutex<Option<(Instant,String,String)>>, unicast_gen_lock:Mutex<()>, // (at, host+token key, m3u)
 }
 // Auto-probe (page open) gate: any cached probe data -> no,
 // however old and whether or not something is playing; page
@@ -1669,7 +1684,8 @@ impl Gateway{
         let gw=Arc::new(Gateway{cfg:Mutex::new(cfg.clone()),operator,hub:Hub::new(iface,&cfg),started:Instant::now(),
             epg:Mutex::new((0,String::new(),0)),epg_refreshing:AtomicBool::new(false),
             probe_job:Mutex::new((false,0,0,Vec::new(),None,0,0)),live_probe:Mutex::new(HashMap::new()),
-            backup:Mutex::new(Vec::new()),backup_meta:Mutex::new((String::new(),0))});
+            backup:Mutex::new(Vec::new()),backup_meta:Mutex::new((String::new(),0)),
+            unicast_cache:Mutex::new(None),unicast_gen_lock:Mutex::new(())});
         gw.load_caches();
         Ok(gw)
     }
@@ -1904,6 +1920,76 @@ impl Gateway{
         }
         lines.join("\n")+"\n"
     }
+    // 直播源订阅/导出: signed RTSP live URL per channel (the same
+    // operator unicast the gateway falls back to), as a plain m3u
+    // the player can subscribe to or the user can download.
+    // Signed URLs expire, so this is regenerated on subscription
+    // refresh; a 120s whole-file cache + single-flight keep a
+    // player refresh burst from re-signing every channel at once.
+    // Only timeshift channels have a signed live URL; channels the
+    // operator refuses to sign are skipped and counted in the log.
+    fn unicast_m3u(&self,host:&str,token:&str)->Result<String,String>{
+        let key=format!("{}|{}",host,token);
+        if let Some((at,k,body))=&*self.unicast_cache.lock().unwrap(){
+            if *k==key&&at.elapsed()<Duration::from_secs(120){return Ok(body.clone());}
+        }
+        let _gen=self.unicast_gen_lock.lock().unwrap();
+        if let Some((at,k,body))=&*self.unicast_cache.lock().unwrap(){
+            if *k==key&&at.elapsed()<Duration::from_secs(120){return Ok(body.clone());}
+        }
+        let cfg=self.cfg(); let port=cfg_int(&cfg,"PORT",7090);
+        let prefix=if token.is_empty(){String::new()}else{format!("/t/{}",pct_encode(token))};
+        let entries=if cfg.get("MERGE_CHANNELS").map(|s|s=="1").unwrap_or(true){
+            merge_channels(&self.channels(false))
+        }else{
+            self.channels(false).into_iter().filter(|c|!c.multicast.is_empty()).map(|c|(c.clone(),vec![c])).collect()
+        };
+        let mut lines=vec![format!("#EXTM3U x-tvg-url=\"http://{}:{}{}/epg.xml\"",host,port,prefix)];
+        let (mut ok,mut skipped,mut failed,mut relogin_done)=(0u32,0u32,0u32,false);
+        for (primary,cands) in entries{
+            let Some(uc)=cands.iter().find(|c|c.timeshift&&!c.id.is_empty()) else{ skipped+=1; continue; };
+            // Pace real getPlayURL fetches (concurrent/dense calls
+            // made the operator drop connections during probing);
+            // cache hits need no pacing.
+            let url=match self.operator.signed_url_cached(&uc.id){
+                Some(u)=>Ok(u),
+                None=>{
+                    let r=self.operator.signed_url_noforce(&uc.id);
+                    std::thread::sleep(Duration::from_millis(120));
+                    match r{
+                        Err(_) if !relogin_done=>{
+                            relogin_done=true;
+                            let _=self.operator.ensure_login(true);
+                            let r2=self.operator.signed_url_noforce(&uc.id);
+                            std::thread::sleep(Duration::from_millis(120));
+                            r2
+                        }
+                        other=>other,
+                    }
+                }
+            };
+            match url{
+                Ok(u)=>{
+                    let display=&cands[0].name;
+                    let logo=logo_url(host,port,&prefix,&cands[0]);
+                    let logo_attr=if logo.is_empty(){String::new()}else{format!(" tvg-logo=\"{}\"",logo)};
+                    lines.push(format!("#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\"{} quality=\"{}\" group-title=\"{}\",{}",
+                        primary.epg_name,primary.epg_name,logo_attr,quality_label(display),primary.group,display));
+                    lines.push(u);
+                    ok+=1;
+                }
+                Err(e)=>{ failed+=1; log(&format!("unicast export: {} signed url failed: {}",uc.name,e)); }
+            }
+        }
+        log(&format!("unicast m3u generated: {} signed, {} no-unicast skipped, {} sign failed",ok,skipped,failed));
+        // All signings failed (e.g. operator login unreachable):
+        // surface an error and do not cache the empty list, so the
+        // next subscription refresh retries immediately.
+        if ok==0&&failed>0{ return Err(format!("unicast signing failed for all {} channels (operator login unreachable?)",failed)); }
+        let body=lines.join("\n")+"\n";
+        *self.unicast_cache.lock().unwrap()=Some((Instant::now(),key,body.clone()));
+        Ok(body)
+    }
     fn multicast_csv(&self)->String{
         let mut out="number,name,group,channel_id,multicast,udp_url,timeshift\n".to_string();
         for c in self.channels(false){ if c.multicast.is_empty(){continue;}
@@ -2013,6 +2099,44 @@ impl Gateway{
         let _=std::fs::write(self.data_path("epg.xml"),xml);
         log(&format!("epg built: {} programmes",programmes));
     }
+    // Unicast (直播源) probe: signed RTSP live URL (no playseek),
+    // open + first TS batch, then TEARDOWN. Hard 8s cap via a
+    // worker thread so a dead RTSP server cannot stall the probe
+    // job (Rtsp read timeouts are 30s, tuned for playback).
+    fn probe_unicast(self:&Arc<Self>,channel_id:&str)->Value{
+        let gw=self.clone(); let id=channel_id.to_string();
+        let (tx,rx)=mpsc::channel();
+        std::thread::spawn(move||{
+            let t0=Instant::now();
+            let r=(||->Result<usize,String>{
+                let cfg=gw.cfg();
+                // Pace signed-url fetches: 3 concurrent
+                // getPlayURL calls made the operator server drop
+                // connections (EOF), false-negativing ~1/3 of
+                // unicast probes. Serialize + 120ms spacing;
+                // the RTSP pull itself stays concurrent.
+                static SIGNED_GATE:std::sync::OnceLock<Mutex<()>>=std::sync::OnceLock::new();
+                let url={
+                    let _g=SIGNED_GATE.get_or_init(||Mutex::new(())).lock().unwrap();
+                    let u=gw.operator.signed_url(&id);
+                    std::thread::sleep(Duration::from_millis(120));
+                    u?
+                };
+                let mut rtsp=Rtsp::open(&url,&cfg_iface(&cfg,"RTSP_IFACE"))?;
+                let mut batch:Vec<u8>=Vec::with_capacity(65536);
+                let ok=rtsp.next_batch(&mut batch);
+                let n=batch.len(); rtsp.close();
+                if ok&&n>0{Ok(n)}else{Err("no unicast data".into())}
+            })();
+            let _=tx.send(match r{
+                Ok(n)=>json!({"ok":true,"bytes":n,"ms":t0.elapsed().as_millis() as u64}),
+                Err(e)=>json!({"ok":false,"bytes":0,"ms":t0.elapsed().as_millis() as u64,
+                    "error":if e.contains("DESCRIBE")||e.contains("SETUP")||e.contains("PLAY")||e.contains("no unicast"){e}else{"signed url failed".into()}}),
+            });
+        });
+        rx.recv_timeout(Duration::from_secs(8))
+            .unwrap_or_else(|_|json!({"ok":false,"bytes":0,"ms":8000,"error":"unicast probe timeout"}))
+    }
     // force=false (page open/refresh): if any cached probe data
     // exists in memory, never re-probe -- just show the cache,
     // however old. Only no cached data at all (e.g. after
@@ -2028,10 +2152,16 @@ impl Gateway{
             if !force&&!probe_auto_allowed(!job.3.is_empty()){return false;}
             let mut seen=HashSet::new(); let mut targets=Vec::new();
             for c in self.channels(false){
-                if !c.multicast.is_empty()&&seen.insert(c.multicast.clone()){ targets.push((c.name,c.multicast)); }
+                if !c.multicast.is_empty()&&seen.insert(c.multicast.clone()){
+                    targets.push((c.name,c.multicast,c.id,c.timeshift));
+                }
             }
+            // Two status columns, probed in parallel: 组播 (every
+            // channel) and 直播/单播 (timeshift channels only --
+            // the signed RTSP live edge exists only for those).
+            let uni_total=targets.iter().filter(|t|t.3&&!t.2.is_empty()).count();
             let gen=job.5+1;
-            *job=(true,0,targets.len() as u64,Vec::new(),None,gen,0);
+            *job=(true,0,(targets.len()+uni_total) as u64,Vec::new(),None,gen,0);
             self.hub.stop_idle();
             let gw=self.clone();
             std::thread::spawn(move||{
@@ -2049,7 +2179,7 @@ impl Gateway{
                         loop{
                             let i=next.fetch_add(1,Ordering::SeqCst);
                             if i>=targets.len(){break;}
-                            let (name,mcast)=&targets[i];
+                            let (name,mcast,_,_)=&targets[i];
                             {
                                 let mut gate=join_gate.lock().unwrap();
                                 let now=Instant::now();
@@ -2060,7 +2190,7 @@ impl Gateway{
                                 Some((a,p))=>probe_multicast(&a,p,&gw.hub.iface,1.2,3),
                                 None=>json!({"addr":mcast,"ok":false}),
                             };
-                            result["name"]=json!(name);
+                            result["name"]=json!(name); result["kind"]=json!("mcast");
                             gw.live_probe.lock().unwrap().insert(mcast.clone(),
                                 (Instant::now(),result["ok"].as_bool().unwrap_or(false)));
                             let mut job=gw.probe_job.lock().unwrap();
@@ -2069,13 +2199,53 @@ impl Gateway{
                         }
                     }));
                 }
+                // Unicast workers run concurrently with multicast
+                // joins (independent paths); 3 at a time so the
+                // operator RTSP session count stays small.
+                let uni_targets:Vec<(String,String,String)>=targets.iter()
+                    .filter(|t|t.3&&!t.2.is_empty())
+                    .map(|t|(t.0.clone(),t.1.clone(),t.2.clone())).collect();
+                let uni_targets=Arc::new(uni_targets);
+                let uni_next=Arc::new(AtomicUsize::new(0));
+                let mut uni_workers=Vec::new();
+                for _ in 0..3{
+                    let (gw,uni_targets,uni_next)=(gw.clone(),uni_targets.clone(),uni_next.clone());
+                    uni_workers.push(std::thread::spawn(move||{
+                        loop{
+                            let i=uni_next.fetch_add(1,Ordering::SeqCst);
+                            if i>=uni_targets.len(){break;}
+                            let (name,mcast,id)=&uni_targets[i];
+                            let mut result=gw.probe_unicast(id);
+                            result["name"]=json!(name); result["addr"]=json!(mcast);
+                            result["kind"]=json!("uni");
+                            let mut job=gw.probe_job.lock().unwrap();
+                            job.6+=1; result["_seq"]=json!(job.6);
+                            job.3.push(result); job.1+=1;
+                        }
+                    }));
+                }
                 for w in workers{ let _=w.join(); }
+                for w in uni_workers{ let _=w.join(); }
+                let uni_failed:Vec<(String,String,String)>={
+                    let job=gw.probe_job.lock().unwrap();
+                    job.3.iter().filter(|r|r["kind"]=="uni"&&!r["ok"].as_bool().unwrap_or(false))
+                        .filter_map(|r|uni_targets.iter().find(|t|t.1==r["addr"].as_str().unwrap_or("")).cloned())
+                        .collect()
+                };
+                for (name,mcast,id) in &uni_failed{
+                    let mut result=gw.probe_unicast(id);
+                    result["name"]=json!(name); result["addr"]=json!(mcast);
+                    result["kind"]=json!("uni");
+                    let mut job=gw.probe_job.lock().unwrap();
+                    job.6+=1; result["_seq"]=json!(job.6);
+                    if let Some(slot)=job.3.iter_mut().find(|r|r["addr"]==result["addr"]&&r["kind"]=="uni"){ *slot=result; }
+                }
                 // One retry pass over failures: recently-left groups
                 // linger in the operator table and false-negative live
                 // channels on the first pass.
                 let failed:Vec<(String,String)>={
                     let job=gw.probe_job.lock().unwrap();
-                    job.3.iter().filter(|r|!r["ok"].as_bool().unwrap_or(false))
+                    job.3.iter().filter(|r|r["kind"]=="mcast"&&!r["ok"].as_bool().unwrap_or(false))
                         .map(|r|(r["name"].as_str().unwrap_or("").into(),r["addr"].as_str().unwrap_or("").into()))
                         .collect()
                 };
@@ -2090,16 +2260,18 @@ impl Gateway{
                         Some((a,p))=>probe_multicast(&a,p,&gw.hub.iface,2.0,3),
                         None=>json!({"addr":mcast,"ok":false}),
                     };
-                    result["name"]=json!(name);
+                    result["name"]=json!(name); result["kind"]=json!("mcast");
                     gw.live_probe.lock().unwrap().insert(mcast.clone(),
                         (Instant::now(),result["ok"].as_bool().unwrap_or(false)));
                     let mut job=gw.probe_job.lock().unwrap();
                     job.6+=1; result["_seq"]=json!(job.6);
-                    if let Some(slot)=job.3.iter_mut().find(|r|r["addr"]==result["addr"]){ *slot=result; }
+                    if let Some(slot)=job.3.iter_mut().find(|r|r["addr"]==result["addr"]&&r["kind"]=="mcast"){ *slot=result; }
                 }
                 let mut job=gw.probe_job.lock().unwrap(); job.0=false; job.4=Some(Instant::now());
-                let ok=job.3.iter().filter(|r|r["ok"].as_bool().unwrap_or(false)).count();
-                log(&format!("probe all done: {}/{} alive",ok,targets.len()));
+                let ok=job.3.iter().filter(|r|r["kind"]=="mcast"&&r["ok"].as_bool().unwrap_or(false)).count();
+                let uni_ok=job.3.iter().filter(|r|r["kind"]=="uni"&&r["ok"].as_bool().unwrap_or(false)).count();
+                let uni_n=job.3.iter().filter(|r|r["kind"]=="uni").count();
+                log(&format!("probe all done: multicast {}/{} alive, unicast {}/{} alive",ok,targets.len(),uni_ok,uni_n));
             });
         } true
     }
@@ -2413,7 +2585,7 @@ fn handle(gw:&Arc<Gateway>,mut stream:TcpStream,client:String){
     // Long-lived streams run on dedicated threads so the worker pool
     // (WORKERS) only handles short requests and never starves admin/API.
     let bare=req.path.strip_prefix("/t/").and_then(|r|r.find('/').map(|i|&r[i..])).unwrap_or(&req.path);
-    if ["/play/","/udp/","/rtp/"].iter().any(|p|bare.starts_with(p))||bare=="/tv"||bare=="/live"{
+    if ["/play/","/udp/","/rtp/"].iter().any(|p|bare.starts_with(p))||bare=="/tv"||bare=="/live"||bare=="/unicast.m3u"{
         let gw=gw.clone();
         std::thread::spawn(move||{ let mut s=stream; route(&gw,&req,&mut s); });
     }else{
@@ -2556,7 +2728,7 @@ fn route(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream){
                 _=>send_text(stream,404,"not found",&cors),
             }
         }
-        _ if ["/playlist.m3u","/multicast.m3u","/multicast.json","/multicast.csv","/epg.xml","/tv","/live"].contains(&path.as_str())
+        _ if ["/playlist.m3u","/multicast.m3u","/unicast.m3u","/multicast.json","/multicast.csv","/epg.xml","/tv","/live"].contains(&path.as_str())
             || path.starts_with("/udp/")||path.starts_with("/rtp/")||path.starts_with("/play/")||path.starts_with("/logo/")=>{
             if !gw.enabled(){ return send_text(stream,503,"iptv-gateway is disabled",&cors); }
             if !stream_authorized(&cfg){ return send_text(stream,403,"forbidden: token required",&cors); }
@@ -2580,6 +2752,21 @@ fn stream_get(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,path:&str
                 "audio/x-mpegurl; charset=utf-8","private, max-age=300",cors)
         }
         "/multicast.m3u"=>send(stream,200,gw.multicast_m3u(&host,&token).as_bytes(),"audio/x-mpegurl; charset=utf-8",&[],cors),
+        "/unicast.m3u"=>{
+            // 直播源订阅: signed RTSP URLs, regenerated per refresh
+            // (120s cache inside); ?download=1 exports the file.
+            // private/no-cache: signed URLs are account-bound.
+            let body=match gw.unicast_m3u(&host,&token){
+                Ok(b)=>b, Err(e)=>return send_text(stream,502,&e,cors) };
+            if req.query.get("download").map(|v|v=="1").unwrap_or(false){
+                send(stream,200,body.as_bytes(),"audio/x-mpegurl; charset=utf-8",
+                    &[("Content-Disposition","attachment; filename=\"iptv-gateway-unicast.m3u\""),
+                      ("Cache-Control","private, no-cache")],cors)
+            }else{
+                send(stream,200,body.as_bytes(),"audio/x-mpegurl; charset=utf-8",
+                    &[("Cache-Control","private, no-cache")],cors)
+            }
+        }
         "/multicast.json"=>{
             let rows:Vec<Value>=gw.channels(false).iter().filter(|c|!c.multicast.is_empty()).map(|c|json!({
                 "number":c.number,"name":c.name,"group":c.group,"channel_id":c.id,"multicast":c.multicast,
@@ -3216,7 +3403,18 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                         None=>send_text(stream,400,"bad multicast address",cors),
                         Some((a,p))=>{
                             let secs=body["seconds"].as_f64().unwrap_or(3.0);
-                            send_json(stream,200,&probe_multicast(&a,p,&gw.hub.iface,secs,0),cors)
+                            let id=body["id"].as_str().unwrap_or("").to_string();
+                            let uni=if id.is_empty(){None}else{
+                                let gw2=gw.clone();
+                                Some(std::thread::spawn(move||gw2.probe_unicast(&id)))
+                            };
+                            let mut r=probe_multicast(&a,p,&gw.hub.iface,secs,0);
+                            match uni{
+                                Some(h)=>{ let u=h.join().unwrap_or_else(|_|json!({"ok":false}));
+                                    r["uni_ok"]=u["ok"].clone(); r["uni_ms"]=u["ms"].clone(); }
+                                None=>{ r["uni_ok"]=Value::Null; }
+                            }
+                            send_json(stream,200,&r,cors)
                         }
                     }
                 }

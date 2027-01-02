@@ -83,6 +83,11 @@ var SETTING_FIELDS = [
 return view.extend({
 	render: function() {
 		var inputs = {};
+		var ghVer = E('span', {}, [ 'v—' ]);
+		var ghLink = E('a', { 'href': 'https://github.com/terryz89/iptv-gateway', 'target': '_blank', 'rel': 'noopener', 'title': '项目地址', 'style': 'display:inline-flex;align-items:center;gap:6px;color:#666;text-decoration:none;transition:color .15s' }, [ ghVer ]);
+		ghLink.insertAdjacentHTML('afterbegin', '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>');
+		ghLink.addEventListener('mouseover', function() { ghLink.style.color = '#000'; });
+		ghLink.addEventListener('mouseout', function() { ghLink.style.color = '#666'; });
 		var statusBox = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ _('状态') ]),
 			E('p', {}, [ _('正在读取 IPTV Gateway 状态…') ])
@@ -316,19 +321,6 @@ return view.extend({
 		var lastCfg = {};
 		function updateSub(c) {
 			lastCfg = Object.assign({}, lastCfg, c || {});
-			var port = lastCfg.PORT || 7090;
-			var base = 'http://' + location.hostname + ':' + port;
-			var lan = document.getElementById('iptv-lan-sub');
-			var ext = document.getElementById('iptv-ext-sub');
-			if (lan) lan.textContent = '内网订阅：' + base +
-				'/playlist.m3u' + ' · 节目单：' + base + '/epg.xml';
-			if (ext) ext.textContent =
-				'公网订阅（把主机名换成 DDNS 域名）：' + (lastCfg.TOKEN_MODE === 'content'
-					? base + '/playlist.m3u?token=' +
-						(lastCfg.TOKEN ? encodeURIComponent(lastCfg.TOKEN) : '<令牌>')
-					: base + '/t/' +
-						(lastCfg.TOKEN ? encodeURIComponent(lastCfg.TOKEN) : '<令牌>') +
-						'/playlist.m3u');
 			if (inputs.TOKEN && document.activeElement !== inputs.TOKEN &&
 					lastCfg.TOKEN !== undefined)
 				inputs.TOKEN.value = lastCfg.TOKEN || '';
@@ -342,6 +334,7 @@ return view.extend({
 			return Promise.all([ apiGet('/api/status'), apiGet('/api/config') ])
 			.then(function(res) {
 				var s = res[0], c = res[1];
+				if (s.version) ghVer.textContent = 'v' + s.version;
 				if (logoImg) logoImg.style.height = ({unicom:33, telecom:40, mobile:64}[s.operator] || 33) + 'px';
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
@@ -354,13 +347,11 @@ return view.extend({
 					' · EPG 节目 ' + s.epg_programmes
 				]));
 				statusBox.appendChild(E('p', {}, [
-					'版本 ' + s.version + ' · 上游接口 ' + s.upstream_iface +
+					'上游接口 ' + s.upstream_iface +
 					' (' + (s.upstream_ip || '-') + ') · 直播 ' + s.live_mode +
 					' · 回看 ' + s.catchup_mode +
 					' · 令牌 ' + (c.TOKEN ? '已设置' : '未设置')
 				]));
-				statusBox.appendChild(E('p', { 'id': 'iptv-lan-sub' }, []));
-				statusBox.appendChild(E('p', { 'id': 'iptv-ext-sub' }, []));
 				updateSub(withMode(c));
 				fillIfaces(c);
 				fillSettings(c);
@@ -450,10 +441,7 @@ return view.extend({
 				].concat([ switchBox ]).concat(otherRows)
 					.concat([ backupRow, logLevelRow, logExportRow ]))
 			]),
-			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
-				'项目地址：',
-				E('a', { 'href': 'https://github.com/terryz89/iptv-gateway', 'target': '_blank', 'rel': 'noopener' }, [ 'https://github.com/terryz89/iptv-gateway' ])
-			]),
+			E('div', { 'style': 'margin:0.5em 0 1em 0.2em' }, [ ghLink ]),
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-apply',
