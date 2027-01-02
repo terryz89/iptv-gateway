@@ -483,8 +483,8 @@ return view.extend({
 							settingDirty = {};
 							updateSub(r);
 							ui.addNotification(null, E('p', r.restarting
-								? '已保存，服务正在重启；订阅地址已按新令牌更新。'
-								: '已保存并立即生效，订阅地址已更新。'), 'info');
+								? '已保存，服务正在重启。'
+								: '已保存并立即生效。'), 'info');
 							setTimeout(refresh, r.restarting ? 4000 : 1000);
 						}).catch(function(e) {
 							ui.addNotification(null, E('p', '保存失败：' + e.message), 'error');

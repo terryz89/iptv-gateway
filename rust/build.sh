@@ -75,18 +75,17 @@ grep -q '<h2>IPTV Gateway 状态' assets/admin_html.html && \
 # 状态卡下不再显示版本/上游接口/直播/回看/令牌一行
 grep -q 'statusline\|上游接口.*直播.*回看.*令牌' assets/admin_html.html && \
   { echo "Web status card still has version/upstream/mode/token line"; exit 1; }
-# 项目地址：GitHub 图标+v版本号链接（LuCI 与 Web 页脚）
+# 项目地址：LuCI GitHub 图标+v版本号链接；Web 页脚无项目链接
 for k in ghLink; do grep -q "$k" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing GitHub version link $k"; exit 1; }; done
-grep -q 'class="ghlink" href="https://github.com/terryz89/iptv-gateway"' assets/admin_html.html || { echo "Web page missing GitHub link"; exit 1; }
-grep -q 'id="ghver"' assets/admin_html.html || { echo "Web page missing version next to GitHub icon"; exit 1; }
+grep -q 'ghlink\|ghver\|github.com/terryz89/iptv-gateway' assets/admin_html.html && { echo "Web footer still has GitHub link/icon"; exit 1; }
 grep -q '}, \[ ghVer \]);' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing version next to GitHub icon"; exit 1; }
 grep -q "'版本 ' + s.version" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && { echo "LuCI status line still shows version"; exit 1; }
-# GitHub 链接悬停变色（LuCI mouseover + Web .ghlink:hover）
+# GitHub 链接悬停变色（LuCI mouseover）
 grep -q "ghLink.addEventListener('mouseover'" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI GitHub link missing hover color"; exit 1; }
-grep -q '.ghlink:hover{color:#000' assets/admin_html.html || { echo "Web GitHub link missing hover color"; exit 1; }
 # 保存保护：配置未载入禁止保存（防空表单覆盖账号）
 grep -q 'cfgLoaded' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing cfgLoaded save guard"; exit 1; }
 grep -q '配置尚未载入，禁止保存' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing save-guard message"; exit 1; }
+grep -q '订阅地址已更新\|订阅地址已按新令牌更新' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && { echo "LuCI save message still mentions subscription update"; exit 1; }
 grep -q '/api/poll' assets/admin_html.html || \
   { echo "Web status card does not read merged /api/poll"; exit 1; }
 grep -q 'rtp2httpd 状态\|rtp2httpd_status' assets/admin_html.html src/main.rs && \
