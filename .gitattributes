@@ -1,0 +1,5 @@
+# 本项目现为 Rust 单二进制实现；仓库里保留的 Python 文件是旧版遗留，
+# 不计入 GitHub 语言统计，避免项目被识别为 Python。
+*.rs linguist-detectable=true
+files/usr/lib/iptv-gateway/*.py linguist-vendored
+tests/*.py linguist-vendored
