@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "1.4.4";
+const VERSION: &str = "1.4.5";
 const PROBE_CACHE_SECS: u64 = 4*60*60; // 探测结果缓存 4 小时（全量探测与合并选线共用）
 type Cfg = HashMap<String, String>;
 
@@ -1793,6 +1793,7 @@ impl Gateway{
         // playlist was fetched with a token; LAN no-token stays plain
         // /play/), off -> direct multicast URL. Explicit ?symbolic=
         // still overrides per request.
+        let symbolic_opt=symbolic;
         let symbolic=symbolic_enabled(&cfg,symbolic);
         for (primary,cands) in entries{
             let catch=if primary.timeshift&&!primary.id.is_empty(){
@@ -1807,7 +1808,13 @@ impl Gateway{
             // the gateway can switch to the backup when the primary
             // carries no data (and back once it recovers).
             let has_backup=!backup_for(&cands,&self.backup.lock().unwrap()).is_empty();
-            if symbolic||has_backup{
+            // Builtin live always goes through /play/: primary
+            // multicast first, then the operator unicast (signed
+            // RTSP from login) when multicast carries no data,
+            // then user backup lines. Explicit ?symbolic=0 keeps
+            // direct multicast; rtp2httpd mode keeps direct too.
+            let builtin=!cfg.get("LIVE_MODE").map(|s|s=="rtp2httpd").unwrap_or(false);
+            if symbolic||has_backup||(builtin&&symbolic_opt.is_none()){
                 lines.push(format!("http://{}:{}{}/play/{}",host,port,prefix,pct_encode(&channel_key(&primary))));
                 continue;
             }
@@ -2684,7 +2691,22 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
     let zc=cfg_zerocopy(&cfg);
     let (stat,_client_guard)=register_client(client,&service,"组播连接中");
     let mut sent=false;
-    for (idx,c) in cands.iter().enumerate(){
+    for idx in 0..=cands.len(){
+        if idx==primary_count{
+            // Operator unicast backup: signed RTSP live URL from
+            // login (getPlayURL4UIOS, no playseek = live edge).
+            // Tried after every primary multicast line, before
+            // user backup lines; primary recovery wins next play.
+            if let Some(uc)=cands[..primary_count].iter().find(|c|c.timeshift&&!c.id.is_empty()).cloned(){
+                match relay_unicast_line(gw,&uc,stream,&mut sent,&stat){
+                    Ok(true)=>{ log(&format!("play failover: {} unicast stalled/ended, next line",uc.name)); }
+                    Ok(false)=>{ log(&format!("play failover: {} unicast no data, next line",uc.name)); }
+                    Err(_)=>return,
+                }
+            }
+            if idx==cands.len(){break;}
+        }
+        let c=&cands[idx];
         let tier=if idx<primary_count{"主源"}else{"备用源"};
         if c.multicast.is_empty()&&is_http_url(&c.url){
             // http live backup (HLS/direct TS): gateway pulls and
@@ -2718,6 +2740,35 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
         }
     }
     if !sent{ send_text(stream,502,"no line carries data",cors); }
+}
+// Relay operator unicast live (signed RTSP, no playseek).
+// Ok(true)=flowed then ended/stalled, Ok(false)=no data.
+fn relay_unicast_line(gw:&Arc<Gateway>,c:&Channel,stream:&mut TcpStream,sent:&mut bool,
+                      stat:&Arc<ClientStat>)->std::io::Result<bool>{
+    let cfg=gw.cfg();
+    let url=match gw.operator.signed_url(&c.id){ Ok(u)=>u, Err(e)=>{
+        log(&format!("unicast signed url failed {}: {}",c.name,e)); return Ok(false); } };
+    let mut rtsp=match Rtsp::open(&url,&cfg_iface(&cfg,"RTSP_IFACE")){
+        Ok(r)=>r, Err(e)=>{ log(&format!("unicast rtsp open failed {}: {}",c.name,e)); return Ok(false); } };
+    let mut batch:Vec<u8>=Vec::with_capacity(65536);
+    if !rtsp.next_batch(&mut batch){ rtsp.close(); return Ok(false); }
+    if !*sent{ stream_headers(stream); *sent=true; }
+    *stat.state.lock().unwrap()="单播传输中".into();
+    *stat.service.lock().unwrap()=format!("{}\n单播 RTSP",c.name);
+    log(&format!("play 单播备用: {} (multicast {} no data)",c.name,c.multicast));
+    loop{
+        if stat.kill.load(Ordering::SeqCst){ rtsp.close();
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,"disconnected by admin")); }
+        RELAY_BATCHES.fetch_add(1,Ordering::Relaxed);
+        let q=batch.len() as u64;
+        stat.queue.store(q,Ordering::Relaxed);
+        stat.queue_cap.store(65536,Ordering::Relaxed);
+        stat.queue_peak.fetch_max(q,Ordering::Relaxed);
+        if stat_send(stat,q,write_chunk(stream,&batch)).is_err(){ rtsp.close();
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,"client gone")); }
+        if !rtsp.next_batch(&mut batch){break;}
+    }
+    rtsp.close(); Ok(true)
 }
 // ---- http backup source relay ----
 // Backup lines that are plain http(s) live URLs (HLS .m3u8 or a

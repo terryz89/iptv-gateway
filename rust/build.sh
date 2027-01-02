@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build Rust iptv-gateway 1.4.4 packages (x86_64 musl static binary).
+# Build Rust iptv-gateway 1.4.5 packages (x86_64 musl static binary).
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.4.4
+VERSION=1.4.5
 OUT="${1:-../dist-rust}"
 mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 BIN=target/x86_64-unknown-linux-musl/release/iptv-gateway

@@ -197,3 +197,11 @@ stackia/rtp2httpd（https://github.com/stackia/rtp2httpd ）
   http-user-agent/http-referrer 与 `#KODIPROP` stream_headers
   会带上。加密 HLS（EXT-X-KEY）不支持。匹配与优先级不变：
   主源优先，备用内高分辨率优先，主源恢复后下次播放切回。
+
+- v1.4.5（2027-01-02）：运营商单播自动备用。内置直播走网关
+  选源路径：主源组播优先，组播无流（约 4 秒判定）自动切
+  登录取得的运营商单播直播（签名 RTSP 直播边缘），再不行才
+  走用户备用源；主源恢复后下次播放切回组播。单播只对有
+  回看（timeshift）的频道可用。一份订阅不变，升级后播放器
+  刷新一次订阅即可；显式 `?symbolic=0` 仍直连组播，
+  rtp2httpd 直播模式不变。
