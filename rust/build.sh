@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build Rust iptv-gateway 1.4.3 packages (x86_64 musl static binary).
+# Build Rust iptv-gateway 1.4.4 packages (x86_64 musl static binary).
 set -eu
 cd "$(dirname "$0")"
-VERSION=1.4.3
+VERSION=1.4.4
 OUT="${1:-../dist-rust}"
 mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 BIN=target/x86_64-unknown-linux-musl/release/iptv-gateway
@@ -174,12 +174,20 @@ grep -q 'init_log_file' src/main.rs || { echo "Log file init/reload missing"; ex
 grep -q '本地保存 7 天\|本地保存7天' assets/admin_html.html "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && { echo "Log UI still shows local-retention note"; exit 1; }
 grep -q '/api/logs/export' src/main.rs || { echo "Log export endpoint missing"; exit 1; }
 grep -q "'导出日志'" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI log export button missing"; exit 1; }
-# 导出日志在日志级别下面（otherRows 末项 LOG_LEVEL 之后追加 logExportRow）
-grep -q 'concat(otherRows).concat(\[ logExportRow \])' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI log export not under log level"; exit 1; }
+# 备用源占日志级别原位置，日志级别和日志导出依次往下移
+grep -q 'concat(\[ backupRow, logLevelRow, logExportRow \])' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI backup/log-level/log-export order wrong"; exit 1; }
 [ "$(grep -c '/api/logs/export' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js")" -eq 1 ] || { echo "LuCI log export duplicated (bottom button not removed)"; exit 1; }
 # Token 说明是注释：弱化小字灰色 + 轻背景左边框，与正式内容区分
 for k in tokennote tnrow tnlab 'border-left:3px solid #d3dde8' 'background:#f7f9fc' 'font-size:11.5px' 'grid-template-columns:1fr 1fr'; do
   grep -q "$k" assets/admin_html.html || { echo "Token note comment style missing $k"; exit 1; }
+done
+# 备用源：LuCI 日志级别原位置添加 m3u 文件/网络地址，手动刷新；后端主源优先、备用高分辨率优先
+for k in 备用源 添加网络地址 '添加 m3u 文件' 刷新备用源 '/api/backup' backupRow; do
+  grep -q "$k" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI backup source missing $k"; exit 1; }
+done
+for k in 'fn parse_backup_m3u' 'fn backup_for' 'BACKUP_M3U_URL' 'backup source updated' \
+         'fn relay_http_line' 'fn http_backup_pump' 'fn parse_hls' 'http live backup'; do
+  grep -q "$k" src/main.rs || { echo "Backend backup source missing $k"; exit 1; }
 done
 rm -rf "$WORK/payload/usr/lib/iptv-gateway"
 cp "$BIN" "$WORK/payload/usr/bin/iptv-gateway"

@@ -135,6 +135,7 @@ return view.extend({
 		var settingDirty = {};
 		var checkRows = [];
 		var otherRows = [];
+		var logLevelRow = null;
 		SETTING_FIELDS.forEach(function(f) {
 			var input;
 			if (f.type === 'checkbox') {
@@ -156,15 +157,114 @@ return view.extend({
 			if (f.type === 'checkbox') {
 				checkRows.push(E('label', { 'class': 'iptv-check-label' }, [ input, E('span', {}, [ f.label ]) ]));
 			} else {
-				otherRows.push(E('div', { 'class': 'cbi-value' }, [
+				var row = E('div', { 'class': 'cbi-value' }, [
 					E('label', { 'class': 'cbi-value-title' }, [ f.label ]),
 					E('div', { 'class': 'cbi-value-field' }, [ input ])
-				]));
+				]);
+				/* 日志级别单独留出：备用源占它原来的位置，
+				 * 日志级别和日志导出依次往下移。 */
+				if (f.key === 'LOG_LEVEL')
+					logLevelRow = row;
+				else
+					otherRows.push(row);
 			}
 		});
 		var switchBox = E('div', { 'class': 'iptv-switchbox' }, [
 			E('div', { 'class': 'iptv-switch-grid' }, checkRows)
 		]);
+		/* 备用源放在日志级别原来的位置，日志级别和日志导出依次
+		 * 往下移：添加 m3u 文件或网络地址，只在添加/手动刷新时
+		 * 拉取，不定时刷新。主源无流切备用，主源恢复后下次播放
+		 * 切回主源。 */
+		var backupUrlInput = E('input', {
+			'type': 'text', 'class': 'cbi-input-text', 'style': 'width:100%',
+			'placeholder': '备用源网络地址 http://…/xxx.m3u'
+		});
+		var backupFileInput = E('input', {
+			'type': 'file', 'accept': '.m3u,.m3u8,.txt',
+			'style': 'display:none'
+		});
+		var backupStatus = E('span', { 'style': 'margin-left:.6em;color:#666;font-size:.92em;font-weight:normal' },
+			[ '读取中…' ]);
+		function showBackup(b) {
+			if (!b || !b.count) {
+				backupStatus.textContent = '未添加';
+				return;
+			}
+			var when = b.updated_at
+				? new Date(b.updated_at * 1000).toLocaleString() : '';
+			backupStatus.textContent = '已添加 ' + b.count + ' 条' +
+				(b.source ? ' · ' + b.source : '') + (when ? ' · ' + when : '');
+			if (b.url && document.activeElement !== backupUrlInput)
+				backupUrlInput.value = b.url;
+		}
+		function refreshBackup() {
+			return apiGet('/api/backup').then(showBackup).catch(function() {
+				backupStatus.textContent = '读取失败';
+			});
+		}
+		function backupPost(body, okMsg) {
+			return apiPost('/api/backup', body).then(function(r) {
+				showBackup(r.backup);
+				ui.addNotification(null, E('p', okMsg +
+					'（' + r.count + ' 条；播放器刷新订阅后生效）'), 'info');
+			}).catch(function(e) {
+				ui.addNotification(null, E('p', '备用源失败：' + e.message), 'error');
+				refreshBackup();
+			});
+		}
+		backupFileInput.addEventListener('change', function() {
+			var f = backupFileInput.files && backupFileInput.files[0];
+			backupFileInput.value = '';
+			if (!f) return;
+			if (f.size > 5 * 1024 * 1024) {
+				ui.addNotification(null, E('p', '备用源文件太大（上限 5MB）'), 'error');
+				return;
+			}
+			var reader = new FileReader();
+			reader.onload = function() {
+				backupPost({ content: String(reader.result || ''),
+					filename: f.name }, '备用源文件已添加');
+			};
+			reader.readAsText(f);
+		});
+		var backupBox = E('div', { 'class': 'iptv-backup' }, [
+			E('label', { 'class': 'cbi-value-title' }, [ '备用源', backupStatus ]),
+			backupUrlInput,
+			E('div', { 'style': 'display:flex;gap:.5em;flex-wrap:wrap;margin-top:.5em' }, [
+				E('button', {
+					'class': 'btn cbi-button',
+					'click': function() {
+						var url = backupUrlInput.value.trim();
+						if (!url) {
+							ui.addNotification(null,
+								E('p', '先填备用源网络地址'), 'error');
+							return;
+						}
+						backupPost({ url: url }, '备用源网络地址已添加');
+					}
+				}, [ '添加网络地址' ]),
+				E('button', {
+					'class': 'btn cbi-button',
+					'click': function() { backupFileInput.click(); }
+				}, [ '添加 m3u 文件' ]),
+				backupFileInput,
+				E('button', {
+					'class': 'btn cbi-button',
+					'click': function() {
+						backupPost({ refresh: true }, '备用源已刷新');
+					}
+				}, [ '刷新备用源' ]),
+				E('button', {
+					'class': 'btn cbi-button',
+					'click': function() {
+						backupPost({ clear: true }, '备用源已清除');
+						backupUrlInput.value = '';
+					}
+				}, [ '清除' ])
+			])
+		]);
+		var backupRow = E('div', { 'class': 'cbi-value' }, [ backupBox ]);
 		var logExportRow = E('div', { 'class': 'cbi-value' }, [
 			E('label', { 'class': 'cbi-value-title' }, [ '日志导出' ]),
 			E('div', { 'class': 'cbi-value-field' }, [
@@ -189,6 +289,7 @@ return view.extend({
 				}, [ '导出日志' ])
 			])
 		]);
+		refreshBackup();
 		function fillSettings(c) {
 			SETTING_FIELDS.forEach(function(f) {
 				var input = settingInputs[f.key];
@@ -320,6 +421,7 @@ return view.extend({
 				'.iptv-check-label input[type="checkbox"]{flex:0 0 auto;width:1.15em;height:1.15em;margin:0;cursor:pointer}' +
 				'.iptv-switchbox{border:0;padding:0;margin:0;background:none;height:3.4em;box-sizing:border-box;display:flex;align-items:center}' +
 				'.iptv-switch-grid{display:flex;justify-content:space-between;align-items:center;gap:1em;width:100%;white-space:nowrap}' +
+				'.iptv-backup{width:100%}' +
 				'@media(max-width:34em){.iptv-switch-grid{flex-wrap:wrap;white-space:normal}.iptv-switchbox{height:auto;padding:.5em 0}}'
 			]),
 			E('h2', {}, [ 'IPTV Gateway' ]),
@@ -345,7 +447,8 @@ return view.extend({
 					.concat(formRows.slice(0, 5)).concat(ifaceRows).concat(formRows.slice(5))),
 				E('div', { 'class': 'cbi-section iptv-col' }, [
 					E('h3', {}, [ _('软件设置') ])
-				].concat([ switchBox ]).concat(otherRows).concat([ logExportRow ]))
+				].concat([ switchBox ]).concat(otherRows)
+					.concat([ backupRow, logLevelRow, logExportRow ]))
 			]),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em;color:#666' }, [
 				'项目地址：',

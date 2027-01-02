@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "1.4.3";
+const VERSION: &str = "1.4.4";
 const PROBE_CACHE_SECS: u64 = 4*60*60; // 探测结果缓存 4 小时（全量探测与合并选线共用）
 type Cfg = HashMap<String, String>;
 
@@ -30,7 +30,7 @@ fn defaults() -> Vec<(&'static str, &'static str)> {
         ("UIOS_SRV","http://61.135.97.36:33200"),
         ("EPG_DAYS_BEFORE","7"),("EPG_DAYS_AFTER","1"),
         ("PP_EPG_URL","https://epg.163189.xyz/pp.xml"),
-        ("DATA_DIR","/var/lib/iptv-gateway"),("IMPORT_M3U","/etc/iptv-gateway/multicast.m3u"),
+        ("DATA_DIR","/var/lib/iptv-gateway"),("IMPORT_M3U","/etc/iptv-gateway/multicast.m3u"),("BACKUP_M3U_URL",""),
     ]
 }
 fn config_path() -> String { std::env::var("BJ_IPTV_CONFIG").unwrap_or_else(|_| "/etc/iptv-gateway/iptv-gateway.conf".into()) }
@@ -520,15 +520,16 @@ fn dechunk_bytes(b:&[u8])->String{ let mut out:Vec<u8>=Vec::new(); let mut rest=
 }
 // ---- channel model ----
 #[derive(Clone,Default)]
-struct Channel{ id:String,name:String,number:i64,url:String,multicast:String,timeshift:bool,group:String,epg_name:String,fcc:String,logo:String }
+struct Channel{ id:String,name:String,number:i64,url:String,multicast:String,timeshift:bool,group:String,epg_name:String,fcc:String,logo:String,headers:String }
 impl Channel{
-    fn to_json(&self)->Value{ json!({"id":self.id,"name":self.name,"number":self.number,"url":self.url,"multicast":self.multicast,"timeshift":self.timeshift,"group":self.group,"epg_name":self.epg_name,"fcc":self.fcc,"logo":self.logo}) }
+    fn to_json(&self)->Value{ json!({"id":self.id,"name":self.name,"number":self.number,"url":self.url,"multicast":self.multicast,"timeshift":self.timeshift,"group":self.group,"epg_name":self.epg_name,"fcc":self.fcc,"logo":self.logo,"headers":self.headers}) }
     fn from_json(v:&Value)->Self{ Channel{
         id:v["id"].as_str().unwrap_or("").into(),name:v["name"].as_str().unwrap_or("").into(),
         number:v["number"].as_i64().unwrap_or(9999),url:v["url"].as_str().unwrap_or("").into(),
         multicast:v["multicast"].as_str().unwrap_or("").into(),timeshift:v["timeshift"].as_bool().unwrap_or(false),
         group:v["group"].as_str().unwrap_or("").into(),epg_name:v["epg_name"].as_str().unwrap_or("").into(),
-        fcc:v["fcc"].as_str().unwrap_or("").into(),logo:v["logo"].as_str().unwrap_or("").into()} }
+        fcc:v["fcc"].as_str().unwrap_or("").into(),logo:v["logo"].as_str().unwrap_or("").into(),
+        headers:v["headers"].as_str().unwrap_or("").into()} }
 }
 fn parse_multicast(url:&str)->Option<(String,u16)>{
     let b=url.as_bytes(); let mut i=0;
@@ -703,7 +704,7 @@ fn normalize_channels(raw:&Value)->Vec<Channel>{
             if fcc.is_empty(){ if let Some(i)=url.find("fcc="){ if let Some((a,p))=parse_multicast(&url[i+4..]){ fcc=format!("{}:{}",a,p);} } }
             let ts=match &c["timeShift"]{ Value::String(s)=>!matches!(s.as_str(),"0"|""|"false"|"False"), Value::Bool(b)=>*b, Value::Number(n)=>n.as_i64()!=Some(0), _=>false };
             out.push(Channel{group:group_of(&name),epg_name:epg_name(&name),id,name,number:num,url,
-                multicast:mcast.map(|(a,p)|format!("{}:{}",a,p)).unwrap_or_default(),timeshift:ts,fcc,logo});
+                multicast:mcast.map(|(a,p)|format!("{}:{}",a,p)).unwrap_or_default(),timeshift:ts,fcc,logo,headers:String::new()});
         }
     }
     out.sort_by(|a,b|a.number.cmp(&b.number).then(a.name.cmp(&b.name)));
@@ -721,11 +722,123 @@ fn import_m3u(path:&str)->Vec<Channel>{
             if let Some((a,p))=parse_multicast(ln){
                 out.push(Channel{id:String::new(),name:if name.is_empty(){format!("{}:{}",a,p)}else{name.clone()},
                     number:out.len() as i64+1,url:ln.into(),multicast:format!("{}:{}",a,p),timeshift:false,
-                    group:group.clone(),epg_name:epg_name(&name),fcc:String::new(),logo:String::new()});
+                    group:group.clone(),epg_name:epg_name(&name),fcc:String::new(),logo:String::new(),headers:String::new()});
             }
             name=String::new(); group="导入".into();
         }
     } out
+}
+
+
+// ---- backup source （备用源） ----
+// User-supplied m3u (file upload or network address, manual refresh
+// only) kept in DATA_DIR/backup.m3u. Backup lines are only used when
+// every primary (operator) line of the same channel carries no data;
+// primary always wins, so a recovered primary is used again on the
+// next play. Among backup lines of one channel, higher resolution
+// ranks first.
+fn backup_match_key(name:&str)->String{
+    epg_name(&channel_base_name(name)).chars()
+        .filter(|c|!c.is_whitespace()&&*c!='-'&&*c!='_')
+        .collect::<String>().to_uppercase()
+}
+fn backup_rank(name:&str)->i32{
+    let r=resolution_rank(name);
+    if r!=20{return r;}
+    if name.contains("4K")||name.contains("超高清"){50}
+    else if name.contains("高清"){30}
+    else if name.contains("标清"){10}
+    else{20}
+}
+fn is_http_url(u:&str)->bool{ u.starts_with("http://")||u.starts_with("https://") }
+fn parse_backup_m3u(text:&str)->Vec<Channel>{
+    let mut out:Vec<Channel>=Vec::new();
+    let (mut name,mut tvg_id,mut group)=(String::new(),String::new(),"备用源".to_string());
+    let mut headers=String::new(); // "Name: value" lines from #EXTVLCOPT/#KODIPROP
+    for ln in text.lines().map(|l|l.trim()){
+        if ln.starts_with("#EXTINF"){
+            let attr=|k:&str|->String{
+                let pat=format!("{}=\"",k);
+                ln.find(&pat).map(|i|ln[i+pat.len()..].split('"').next().unwrap_or("").to_string()).unwrap_or_default()
+            };
+            tvg_id=attr("tvg-id");
+            let g=attr("group-title"); if !g.is_empty(){group=g;}
+            name=ln.rsplit(',').next().unwrap_or("").trim().into();
+            if name.is_empty(){name=attr("tvg-name");}
+        }else if ln.starts_with("#EXTVLCOPT:")||ln.starts_with("#KODIPROP:"){
+            // e.g. #EXTVLCOPT:http-user-agent=... / http-referrer=...
+            //      #KODIPROP:inputstream.adaptive.stream_headers=User-Agent=..&Referer=..
+            let opt=ln.splitn(2,':').nth(1).unwrap_or("");
+            if let Some((k,v))=opt.split_once('='){
+                let k=k.trim().to_lowercase();
+                let v=v.trim();
+                let push=|headers:&mut String,n:&str,v:&str|{
+                    if !v.is_empty(){ if !headers.is_empty(){headers.push('\n');}
+                        headers.push_str(&format!("{}: {}",n,v)); } };
+                match k.as_str(){
+                    "http-user-agent"|"user-agent"=>push(&mut headers,"User-Agent",v),
+                    "http-referrer"|"http-referer"|"referer"|"referrer"=>push(&mut headers,"Referer",v),
+                    "inputstream.adaptive.stream_headers"=>{
+                        for pair in v.split('&'){
+                            if let Some((hk,hv))=pair.split_once('='){
+                                push(&mut headers,hk.trim(),hv.trim());
+                            }
+                        }
+                    }
+                    _=>{}
+                }
+            }
+        }else if !ln.is_empty()&&!ln.starts_with('#'){
+            // Multicast lines (udp://, rtp://, http://.../udp/<mc>) and
+            // plain http(s) live lines (HLS .m3u8 or direct TS) are both
+            // backup lines; http lines are pulled and relayed by the
+            // gateway when every primary line carries no data.
+            let mc=parse_multicast(ln).map(|(a,port)|format!("{}:{}",a,port));
+            if mc.is_some()||is_http_url(ln){
+                let mc=mc.unwrap_or_default();
+                let nm=if name.is_empty(){
+                    if mc.is_empty(){ln.to_string()}else{mc.clone()}
+                }else{name.clone()};
+                // dedupe same source: keep the higher-resolution name
+                let dup=out.iter_mut().find(|c|
+                    (!mc.is_empty()&&c.multicast==mc)||(mc.is_empty()&&c.url==ln));
+                if let Some(old)=dup{
+                    if backup_rank(&nm)>backup_rank(&old.name){
+                        old.name=nm; old.id=tvg_id.clone();
+                        if old.headers.is_empty(){old.headers=headers.clone();}
+                    }
+                }else{
+                    out.push(Channel{id:tvg_id.clone(),name:nm.clone(),number:9000+out.len() as i64,
+                        url:ln.into(),multicast:mc,timeshift:false,group:group.clone(),
+                        epg_name:epg_name(&nm),fcc:String::new(),logo:String::new(),
+                        headers:headers.clone()});
+                }
+            }
+            name=String::new(); tvg_id=String::new(); group="备用源".into(); headers=String::new();
+        }
+    }
+    out
+}
+// Backup lines matching one primary channel entry, best first.
+fn backup_for(cands:&[Channel],backup:&[Channel])->Vec<Channel>{
+    let keys:HashSet<String>=cands.iter()
+        .flat_map(|c|[backup_match_key(&c.name),backup_match_key(&c.epg_name)]).collect();
+    let ids:HashSet<&str>=cands.iter().map(|c|c.id.as_str()).filter(|i|!i.is_empty()).collect();
+    let mut hits:Vec<Channel>=backup.iter()
+        .filter(|b|keys.contains(&backup_match_key(&b.name))
+            ||keys.contains(&backup_match_key(&b.epg_name))
+            ||(!b.id.is_empty()&&ids.contains(b.id.as_str())))
+        .filter(|b|b.multicast.is_empty()||cands.iter().all(|c|c.multicast!=b.multicast))
+        .cloned().collect();
+    hits.sort_by(|a,b|backup_rank(&b.name).cmp(&backup_rank(&a.name)).then(a.name.cmp(&b.name)));
+    hits
+}
+fn fetch_backup_url(url:&str)->Result<String,String>{
+    let resp=ureq::get(url).set("User-Agent","iptv-gateway backup-source")
+        .timeout(Duration::from_secs(15)).call().map_err(|e|e.to_string())?;
+    let mut raw=Vec::new();
+    resp.into_reader().take(5*1024*1024).read_to_end(&mut raw).map_err(|e|e.to_string())?;
+    String::from_utf8(raw).map_err(|e|e.to_string())
 }
 
 // ---- operator ----
@@ -1541,6 +1654,7 @@ struct Gateway{
     cfg:Mutex<Cfg>, operator:Arc<dyn OperatorAdapter>, hub:Hub, started:Instant,
     epg:Mutex<(u64,String,u64)>, epg_refreshing:AtomicBool,
     probe_job:Mutex<(bool,u64,u64,Vec<Value>,Option<Instant>,u64,u64)>, live_probe:Mutex<HashMap<String,(Instant,bool)>>,
+    backup:Mutex<Vec<Channel>>, backup_meta:Mutex<(String,u64)>, // (source desc, updated_at)
 }
 // Auto-probe (page open) gate: any cached probe data -> no,
 // however old and whether or not something is playing; page
@@ -1554,7 +1668,8 @@ impl Gateway{
         let iface=cfg_iface(&cfg,"MCAST_IFACE");
         let gw=Arc::new(Gateway{cfg:Mutex::new(cfg.clone()),operator,hub:Hub::new(iface,&cfg),started:Instant::now(),
             epg:Mutex::new((0,String::new(),0)),epg_refreshing:AtomicBool::new(false),
-            probe_job:Mutex::new((false,0,0,Vec::new(),None,0,0)),live_probe:Mutex::new(HashMap::new())});
+            probe_job:Mutex::new((false,0,0,Vec::new(),None,0,0)),live_probe:Mutex::new(HashMap::new()),
+            backup:Mutex::new(Vec::new()),backup_meta:Mutex::new((String::new(),0))});
         gw.load_caches();
         Ok(gw)
     }
@@ -1586,6 +1701,46 @@ impl Gateway{
             let n=xml.matches("<programme").count() as u64;
             *self.epg.lock().unwrap()=(at,xml,n);
         }
+        // Backup source persisted from LuCI upload / network address;
+        // loaded as-is on startup, refreshed only manually.
+        if let Ok(text)=std::fs::read_to_string(self.data_path("backup.m3u")){
+            let rows=parse_backup_m3u(&text);
+            if !rows.is_empty(){
+                let at=std::fs::metadata(self.data_path("backup.m3u")).and_then(|m|m.modified()).ok()
+                    .and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs()).unwrap_or(0);
+                let src=std::fs::read_to_string(self.data_path("backup-source.txt")).unwrap_or_default();
+                log(&format!("backup source loaded: {} lines ({})",rows.len(),src.trim()));
+                *self.backup.lock().unwrap()=rows;
+                *self.backup_meta.lock().unwrap()=(src.trim().to_string(),at);
+            }
+        }
+    }
+    fn backup_status(&self)->Value{
+        let rows=self.backup.lock().unwrap();
+        let meta=self.backup_meta.lock().unwrap();
+        json!({"count":rows.len(),"source":meta.0,"updated_at":meta.1,
+            "url":self.cfg().get("BACKUP_M3U_URL").cloned().unwrap_or_default(),
+            "channels":rows.iter().map(|c|json!({"name":c.name,"multicast":c.multicast,"url":c.url})).collect::<Vec<_>>()})
+    }
+    fn set_backup(&self,text:&str,source:&str)->Result<usize,String>{
+        let rows=parse_backup_m3u(text);
+        if rows.is_empty(){ return Err("m3u 里没有可用源（组播 udp://、rtp:// 或 http 直播源地址）".into()); }
+        let dir=self.cfg().get("DATA_DIR").cloned().unwrap_or_default();
+        let _=std::fs::create_dir_all(&dir);
+        std::fs::write(self.data_path("backup.m3u"),text).map_err(|e|e.to_string())?;
+        let _=std::fs::write(self.data_path("backup-source.txt"),source);
+        let n=rows.len();
+        *self.backup.lock().unwrap()=rows;
+        *self.backup_meta.lock().unwrap()=(source.to_string(),now_s());
+        log(&format!("backup source updated: {} lines from {}",n,source));
+        Ok(n)
+    }
+    fn clear_backup(&self){
+        *self.backup.lock().unwrap()=Vec::new();
+        *self.backup_meta.lock().unwrap()=(String::new(),0);
+        let _=std::fs::remove_file(self.data_path("backup.m3u"));
+        let _=std::fs::remove_file(self.data_path("backup-source.txt"));
+        log("backup source cleared");
     }
     fn save_channel_cache(&self){
         let dir=self.cfg().get("DATA_DIR").cloned().unwrap_or_default();
@@ -1648,7 +1803,11 @@ impl Gateway{
             let logo_attr=if logo.is_empty(){String::new()}else{format!(" tvg-logo=\"{}\"",logo)};
             lines.push(format!("#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\"{} quality=\"{}\" group-title=\"{}\"{} ,{}",
                 primary.epg_name,primary.epg_name,logo_attr,quality_label(display),primary.group,catch,display).replace(" ,",","));
-            if symbolic{
+            // Channels with a backup line always go through /play/ so
+            // the gateway can switch to the backup when the primary
+            // carries no data (and back once it recovers).
+            let has_backup=!backup_for(&cands,&self.backup.lock().unwrap()).is_empty();
+            if symbolic||has_backup{
                 lines.push(format!("http://{}:{}{}/play/{}",host,port,prefix,pct_encode(&channel_key(&primary))));
                 continue;
             }
@@ -1701,15 +1860,29 @@ impl Gateway{
     fn pick_live(&self,channel_id:&str)->Option<Channel>{
         for (primary,cands) in merge_channels(&self.channels(false)){
             if primary.id!=channel_id&&cands.iter().all(|c|c.id!=channel_id){continue;}
-            if cands.len()==1{return Some(cands[0].clone());}
-            for c in &cands{
+            // primary lines first (resolution order), backup lines
+            // after (their own resolution order); a recovered primary
+            // is picked again because it is always probed first.
+            let mut all=cands.clone();
+            all.extend(backup_for(&cands,&self.backup.lock().unwrap()));
+            if all.len()==1{return Some(all[0].clone());}
+            let mut http_backup:Option<Channel>=None;
+            for c in &all{
+                if c.multicast.is_empty(){
+                    if http_backup.is_none(){http_backup=Some(c.clone());}
+                    continue;
+                }
                 let cached=self.live_probe.lock().unwrap().get(&c.multicast).cloned();
                 let ok=match cached{ Some((t,ok)) if t.elapsed()<Duration::from_secs(PROBE_CACHE_SECS)=>ok,
                     _=>{ let ok=parse_multicast(&c.multicast).map(|(a,p)|
                             probe_multicast(&a,p,&self.hub.iface,1.5,20)["ok"].as_bool().unwrap_or(false)).unwrap_or(false);
                         self.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),ok)); ok } };
-                if ok{ log(&format!("live pick {} -> {} (of {} lines)",primary.name,c.name,cands.len())); return Some(c.clone()); }
+                if ok{ log(&format!("live pick {} -> {} {} (of {} lines)",primary.name,c.name,c.multicast,all.len())); return Some(c.clone()); }
                 log(&format!("live pick {}: {} no traffic, trying lower",primary.name,c.name));
+            }
+            if let Some(h)=http_backup{
+                log(&format!("live pick {} -> http backup {} {}",primary.name,h.name,h.url));
+                return Some(h);
             }
             return Some(cands[0].clone());
         } None
@@ -1957,7 +2130,7 @@ impl Gateway{
             "epg_programmes":epg.2,
             "epg_age_s":if epg.0>0{json!(now_s()-epg.0)}else{Value::Null},
             "active_multicast":self.hub.stats(),"active_streams":ACTIVE_STREAMS.load(Ordering::SeqCst),"max_clients":cfg_int(&cfg,"MAX_CLIENTS",10),"workers":cfg_int(&cfg,"WORKERS",2),
-            "probe_job":{"running":job.0,"done":job.1,"total":job.2},
+            "probe_job":{"running":job.0,"done":job.1,"total":job.2},"backup_lines":self.backup.lock().unwrap().len(),
         })
     }
 }
@@ -2329,6 +2502,7 @@ fn route(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream){
                     }
                 }
                 "/api/status"=>send_json(stream,200,&gw.status(),&cors),
+                "/api/backup"=>send_json(stream,200,&gw.backup_status(),&cors),
                 "/api/relay_status"=>send_json(stream,200,&gw.relay_status(),&cors),
                 "/api/channels"=>send_json(stream,200,&Value::Array(gw.channels(false).iter().map(|c|c.to_json()).collect()),&cors),
                 "/api/logs"=>{ let rows=LOGS.lock().unwrap().clone(); let tail=&rows[rows.len().saturating_sub(500)..];
@@ -2414,11 +2588,13 @@ fn stream_get(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,path:&str
             match gw.pick_live(&ch){
                 None=>send_text(stream,404,"unknown channel",cors),
                 Some(picked)=>{
-                    if cfg.get("LIVE_MODE").map(|s|s=="rtp2httpd").unwrap_or(false){
+                    if cfg.get("LIVE_MODE").map(|s|s=="rtp2httpd").unwrap_or(false)&&!picked.multicast.is_empty(){
                         let url=format!("http://{}:{}/udp/{}",host,cfg_int(cfg,"RTP2HTTPD_PORT",5140),picked.multicast);
                         send(stream,302,b"","text/plain",&[("Location",&url)],cors);
                     }else if let Some((a,p))=parse_multicast(&picked.multicast){
                         relay_multicast(gw,stream,&a,p,cors,&req.client,&service_label(&picked.name,&picked.multicast));
+                    }else if is_http_url(&picked.url){
+                        relay_http_backup(gw,stream,&picked,cors,&req.client);
                     }else{ send_text(stream,400,"bad multicast address",cors); }
                 }
             }
@@ -2497,7 +2673,9 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
     for (primary,cs) in merge_channels(&gw.channels(false)){
         if key==channel_key(&primary)||cs.iter().any(|c|key==channel_key(c)){ cands=Some(cs); break; }
     }
-    let Some(cands)=cands else{ return send_text(stream,404,"unknown channel",cors); };
+    let Some(mut cands)=cands else{ return send_text(stream,404,"unknown channel",cors); };
+    let primary_count=cands.len();
+    cands.extend(backup_for(&cands,&gw.backup.lock().unwrap()));
     let service=service_label(&cands[0].name,&cands[0].multicast);
     let cfg=gw.cfg();
     let Some(_guard)=acquire_stream(&cfg) else{
@@ -2506,16 +2684,32 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
     let zc=cfg_zerocopy(&cfg);
     let (stat,_client_guard)=register_client(client,&service,"组播连接中");
     let mut sent=false;
-    for c in &cands{
+    for (idx,c) in cands.iter().enumerate(){
+        let tier=if idx<primary_count{"主源"}else{"备用源"};
+        if c.multicast.is_empty()&&is_http_url(&c.url){
+            // http live backup (HLS/direct TS): gateway pulls and
+            // relays it; only reached after higher lines had no data.
+            *stat.service.lock().unwrap()=format!("{}\n{}",c.name,c.url);
+            log(&format!("play {}: {} {}",tier,c.name,c.url));
+            match relay_http_line(c,stream,&mut sent,&stat){
+                Ok(true)=>{ log(&format!("play failover: {} http backup stalled/ended, next line",c.name)); }
+                Ok(false)=>{ log(&format!("play failover: {} http backup no data, next line",c.name)); }
+                Err(_)=>return,
+            }
+            continue;
+        }
         let Some((a,p))=parse_multicast(&c.multicast) else{continue};
         let Ok(mut cursor)=gw.hub.subscribe(&a,p) else{continue};
         if !cursor.wait_first(Duration::from_secs(4)){
-            log(&format!("play failover: {} no data, next line",c.name)); continue;
+            gw.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),false));
+            log(&format!("play failover: {} {} {} no data, next line",tier,c.name,c.multicast)); continue;
         }
         {
             if !sent{ stream_headers(stream); sent=true; }
             *stat.state.lock().unwrap()="组播传输中".into();
             *stat.service.lock().unwrap()=service_label(&c.name,&c.multicast);
+            gw.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),true));
+            log(&format!("play {}: {} {}",tier,c.name,c.multicast));
             match relay_ring(&mut cursor,stream,zc,Duration::from_secs(8),&stat){
                     Ok(true)=>{ log(&format!("play failover: {} stalled, next line",c.name)); }
                     Ok(false)=>{ log(&format!("play failover: {} source closed, next line",c.name)); }
@@ -2524,6 +2718,263 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
         }
     }
     if !sent{ send_text(stream,502,"no line carries data",cors); }
+}
+// ---- http backup source relay ----
+// Backup lines that are plain http(s) live URLs (HLS .m3u8 or a
+// direct TS stream) are pulled by the gateway and relayed to the
+// player as one continuous TS stream, same /play/ entry as
+// multicast. Only reached when every primary (and higher-ranked
+// backup) line carried no data, so primary recovery wins on the
+// next play. A reader thread feeds chunks through a bounded
+// channel: first-data and stall timeouts stay enforceable even
+// though the upstream read itself blocks, and dropping the
+// receiver (client gone / failover) stops the pull.
+fn http_backup_agent()->ureq::Agent{
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(15))
+        .build()
+}
+fn http_backup_get(agent:&ureq::Agent,url:&str,headers:&str)->Result<ureq::Response,String>{
+    let mut req=agent.get(url)
+        .set("User-Agent","iptv-gateway backup-source")
+        .set("Accept","*/*");
+    for line in headers.lines(){
+        if let Some((k,v))=line.split_once(':'){
+            let (k,v)=(k.trim(),v.trim());
+            if !k.is_empty()&&!v.is_empty(){ req=req.set(k,v); }
+        }
+    }
+    req.call().map_err(|e|e.to_string())
+}
+// Resolve a possibly-relative HLS URI against the playlist URL.
+fn resolve_url(base:&str,rel:&str)->String{
+    let rel=rel.trim();
+    if is_http_url(rel){ return rel.to_string(); }
+    let Some(scheme_end)=base.find("://") else{ return rel.to_string() };
+    let after=&base[scheme_end+3..];
+    let authority=after.split('/').next().unwrap_or("");
+    let origin=&base[..scheme_end+3+authority.len()];
+    if let Some(r)=rel.strip_prefix("//"){
+        return format!("{}://{}", &base[..scheme_end], r);
+    }
+    if rel.starts_with('/'){ return format!("{}{}",origin,rel); }
+    let path=base.split(['?','#']).next().unwrap_or(base);
+    match path.rfind('/'){
+        Some(i)=>format!("{}/{}", &path[..i], rel),
+        None=>format!("{}/{}", origin, rel),
+    }
+}
+struct HlsPlaylist{
+    variant:Option<String>,       // master playlist: best variant URL
+    segments:Vec<(u64,String)>,   // (media sequence, segment URL)
+    init:Option<String>,          // EXT-X-MAP init segment URL
+    target:f64, endlist:bool, encrypted:bool,
+}
+fn parse_hls(text:&str,base:&str)->HlsPlaylist{
+    let mut out=HlsPlaylist{variant:None,segments:Vec::new(),init:None,
+        target:6.0,endlist:false,encrypted:false};
+    let mut seq:u64=0;
+    let mut best_bw:u64=0;
+    let mut pending_bw:Option<u64>=None;
+    for ln in text.lines().map(|l|l.trim()){
+        if let Some(v)=ln.strip_prefix("#EXT-X-TARGETDURATION:"){
+            out.target=v.trim().parse().unwrap_or(6.0);
+        }else if let Some(v)=ln.strip_prefix("#EXT-X-MEDIA-SEQUENCE:"){
+            seq=v.trim().parse().unwrap_or(0);
+        }else if ln.starts_with("#EXT-X-ENDLIST"){
+            out.endlist=true;
+        }else if ln.starts_with("#EXT-X-KEY:"){
+            if !ln.contains("METHOD=NONE"){ out.encrypted=true; }
+        }else if ln.starts_with("#EXT-X-MAP:"){
+            if let Some(i)=ln.find("URI=\""){
+                let uri=ln[i+5..].split('"').next().unwrap_or("");
+                if !uri.is_empty(){ out.init=Some(resolve_url(base,uri)); }
+            }
+        }else if ln.starts_with("#EXT-X-STREAM-INF:"){
+            pending_bw=Some(ln.split("BANDWIDTH=").nth(1)
+                .and_then(|v|v.split(|c:char|!c.is_ascii_digit()).next())
+                .and_then(|v|v.parse().ok()).unwrap_or(0));
+        }else if !ln.is_empty()&&!ln.starts_with('#'){
+            if let Some(bw)=pending_bw.take(){
+                if out.variant.is_none()||bw>best_bw{
+                    best_bw=bw; out.variant=Some(resolve_url(base,ln));
+                }
+            }else{
+                out.segments.push((seq,resolve_url(base,ln)));
+                seq+=1;
+            }
+        }
+    }
+    out
+}
+// Reader thread body: sends stream chunks; Err string ends it.
+fn http_backup_pump(url:String,headers:String,tx:mpsc::SyncSender<Result<Vec<u8>,String>>){
+    let agent=http_backup_agent();
+    let send=|tx:&mpsc::SyncSender<Result<Vec<u8>,String>>,b:Vec<u8>|->bool{
+        b.is_empty()||tx.send(Ok(b)).is_ok()
+    };
+    // First fetch decides HLS vs direct stream by content, not by
+    // URL suffix (many live URLs hide .m3u8 behind a path/query).
+    let resp=match http_backup_get(&agent,&url,&headers){
+        Ok(r)=>r, Err(e)=>{ let _=tx.send(Err(e)); return; }
+    };
+    let ctype=resp.content_type().to_lowercase();
+    let mut reader=resp.into_reader();
+    let mut head=vec![0u8;8192];
+    let n=match reader.read(&mut head){
+        Ok(n)=>n, Err(e)=>{ let _=tx.send(Err(e.to_string())); return; }
+    };
+    head.truncate(n);
+    let head_text=String::from_utf8_lossy(&head);
+    let is_hls=ctype.contains("mpegurl")||head_text.trim_start().starts_with("#EXTM3U");
+    if !is_hls{
+        // Direct stream (TS/FLV/...): pass bytes through as-is.
+        if !send(&tx,head){ return; }
+        let mut buf=vec![0u8;65536];
+        loop{
+            match reader.read(&mut buf){
+                Ok(0)=>{ let _=tx.send(Err("http backup stream ended".into())); return; }
+                Ok(n)=>{ if !send(&tx,buf[..n].to_vec()){ return; } }
+                Err(e)=>{ let _=tx.send(Err(e.to_string())); return; }
+            }
+        }
+    }
+    // HLS: read the whole first playlist, follow master -> variant,
+    // then poll the media playlist and relay new segments in order.
+    let mut text=head_text.into_owned();
+    let mut rest=Vec::new();
+    if reader.take(2*1024*1024).read_to_end(&mut rest).is_err(){
+        let _=tx.send(Err("hls playlist read failed".into())); return;
+    }
+    text.push_str(&String::from_utf8_lossy(&rest));
+    let mut playlist_url=url.clone();
+    let mut pl=parse_hls(&text,&playlist_url);
+    if let Some(variant)=pl.variant.clone(){
+        playlist_url=variant;
+        match http_backup_get(&agent,&playlist_url,&headers)
+            .and_then(|r|{ let mut t=String::new();
+                r.into_reader().take(2*1024*1024).read_to_string(&mut t)
+                    .map(|_|t).map_err(|e|e.to_string()) }){
+            Ok(t)=>{ pl=parse_hls(&t,&playlist_url); }
+            Err(e)=>{ let _=tx.send(Err(e)); return; }
+        }
+    }
+    if pl.encrypted{
+        let _=tx.send(Err("hls backup is encrypted (EXT-X-KEY), not supported".into()));
+        return;
+    }
+    let mut next_seq:Option<u64>=None;
+    let mut sent_init=false;
+    let mut failures=0;
+    loop{
+        if !sent_init{
+            if let Some(init)=&pl.init{
+                match http_backup_get(&agent,init,&headers)
+                    .and_then(|r|{ let mut b=Vec::new();
+                        r.into_reader().take(16*1024*1024).read_to_end(&mut b)
+                            .map(|_|b).map_err(|e|e.to_string()) }){
+                    Ok(b)=>{ if !send(&tx,b){ return; } }
+                    Err(e)=>{ let _=tx.send(Err(e)); return; }
+                }
+            }
+            sent_init=true;
+        }
+        // Start near the live edge: last 3 segments of the first
+        // playlist, then every newer sequence exactly once.
+        let start=match next_seq{
+            Some(s)=>s,
+            None=>pl.segments.iter().map(|(s,_)|*s)
+                .max().map(|m|m.saturating_sub(2)).unwrap_or(0),
+        };
+        let mut progressed=false;
+        for (seq,seg) in &pl.segments{
+            if *seq<start{ continue; }
+            match http_backup_get(&agent,seg,&headers)
+                .and_then(|r|{ let mut b=Vec::new();
+                    r.into_reader().take(64*1024*1024).read_to_end(&mut b)
+                        .map(|_|b).map_err(|e|e.to_string()) }){
+                Ok(b) if !b.is_empty()=>{
+                    if !send(&tx,b){ return; }
+                    next_seq=Some(seq+1); progressed=true; failures=0;
+                }
+                _=>{ failures+=1; }
+            }
+        }
+        if pl.endlist{
+            let _=tx.send(Err("hls backup ended (ENDLIST)".into())); return;
+        }
+        if failures>10{
+            let _=tx.send(Err("hls backup segments keep failing".into())); return;
+        }
+        // Poll at half the target duration (clamped), sooner after
+        // progress so segment cadence is not the bottleneck.
+        let wait=if progressed{ (pl.target/2.0).clamp(0.5,5.0) }else{ 1.0 };
+        std::thread::sleep(Duration::from_secs_f64(wait));
+        match http_backup_get(&agent,&playlist_url,&headers)
+            .and_then(|r|{ let mut t=String::new();
+                r.into_reader().take(2*1024*1024).read_to_string(&mut t)
+                    .map(|_|t).map_err(|e|e.to_string()) }){
+            Ok(t)=>{
+                pl=parse_hls(&t,&playlist_url);
+                if pl.encrypted{
+                    let _=tx.send(Err("hls backup is encrypted (EXT-X-KEY), not supported".into()));
+                    return;
+                }
+            }
+            Err(_)=>{ failures+=1; }
+        }
+    }
+}
+// Relay one http backup line to the client. Returns Ok(true) when
+// data flowed then stalled/ended (caller may fail over to the next
+// line), Ok(false) when it never produced data, Err on client
+// write failure (caller stops).
+fn relay_http_line(c:&Channel,stream:&mut TcpStream,sent:&mut bool,
+                   stat:&Arc<ClientStat>)->std::io::Result<bool>{
+    let (tx,rx)=mpsc::sync_channel::<Result<Vec<u8>,String>>(64);
+    let (url,headers)=(c.url.clone(),c.headers.clone());
+    std::thread::spawn(move||http_backup_pump(url,headers,tx));
+    let mut flowed=false;
+    loop{
+        if stat.kill.load(Ordering::SeqCst){
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,"disconnected by admin"));
+        }
+        // First data within 10s, then no gap over 20s (HLS segment
+        // cadence included) before failing over.
+        let wait=if flowed{Duration::from_secs(20)}else{Duration::from_secs(10)};
+        match rx.recv_timeout(wait){
+            Ok(Ok(chunk))=>{
+                if !*sent{ stream_headers(stream); *sent=true; }
+                flowed=true;
+                *stat.state.lock().unwrap()="备用源传输中".into();
+                stat_send(stat,chunk.len() as u64,stream.write_all(&chunk))?;
+            }
+            Ok(Err(e))=>{
+                log(&format!("http backup {} ended: {}",c.name,e));
+                return Ok(flowed);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)=>{
+                log(&format!("http backup {} {} no data, next line",c.name,c.url));
+                return Ok(flowed);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(flowed),
+        }
+    }
+}
+fn relay_http_backup(gw:&Arc<Gateway>,stream:&mut TcpStream,c:&Channel,cors:&str,client:&str){
+    let cfg=gw.cfg();
+    let Some(_guard)=acquire_stream(&cfg) else{
+        log_warn("max clients reached, rejecting stream");
+        return send_text(stream,503,"max clients reached",cors); };
+    let service=format!("{}\n{}",c.name,c.url);
+    let (stat,_client_guard)=register_client(client,&service,"备用源连接中");
+    log(&format!("play 备用源: {} {}",c.name,c.url));
+    let mut sent=false;
+    match relay_http_line(c,stream,&mut sent,&stat){
+        Ok(_)=>{ if !sent{ send_text(stream,502,"http backup carries no data",cors); } }
+        Err(_)=>{}
+    }
 }
 fn relay_catchup(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,host:&str,cors:&str){
     let ch=req.query.get("ch").cloned().unwrap_or_default();
@@ -2726,6 +3177,59 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                         Some(client)=>{ log(&format!("disconnect requested for client {} (id {})",client,id));
                             send_json(stream,200,&json!({"ok":true,"id":id}),cors) }
                         None=>send_json(stream,404,&json!({"error":"client not found"}),cors),
+                    }
+                }
+                "/api/backup"=>{
+                    // Manual refresh only: adding a new file/address
+                    // (or pressing refresh) is the only time the
+                    // backup m3u is (re)fetched. No timer.
+                    let url=body["url"].as_str().unwrap_or("").trim().to_string();
+                    let content=body["content"].as_str().unwrap_or("").to_string();
+                    let filename=body["filename"].as_str().unwrap_or("backup.m3u").trim().to_string();
+                    if !content.is_empty(){
+                        match gw.set_backup(&content,&format!("文件 {}",filename)){
+                            Ok(n)=>send_json(stream,200,&json!({"ok":true,"count":n,"backup":gw.backup_status()}),cors),
+                            Err(e)=>send_json(stream,400,&json!({"error":e}),cors),
+                        }
+                    }else if !url.is_empty(){
+                        if !(url.starts_with("http://")||url.starts_with("https://")){
+                            return send_json(stream,400,&json!({"error":"备用源地址须以 http:// 或 https:// 开头"}),cors);
+                        }
+                        match fetch_backup_url(&url).and_then(|t|gw.set_backup(&t,&format!("网络地址 {}",url))){
+                            Ok(n)=>{
+                                { let mut c=gw.cfg.lock().unwrap();
+                                  c.insert("BACKUP_M3U_URL".into(),url.clone()); save_config(&c); }
+                                send_json(stream,200,&json!({"ok":true,"count":n,"backup":gw.backup_status()}),cors)
+                            }
+                            Err(e)=>send_json(stream,502,&json!({"error":format!("拉取备用源失败：{}",e)}),cors),
+                        }
+                    }else if body["refresh"].as_bool().unwrap_or(false){
+                        let saved=gw.cfg().get("BACKUP_M3U_URL").cloned().unwrap_or_default();
+                        if saved.is_empty(){
+                            // file-uploaded backup: reload from disk
+                            match std::fs::read_to_string(gw.data_path("backup.m3u")){
+                                Ok(t)=>{
+                                    let src=gw.backup_meta.lock().unwrap().0.clone();
+                                    match gw.set_backup(&t,&src){
+                                        Ok(n)=>send_json(stream,200,&json!({"ok":true,"count":n,"backup":gw.backup_status()}),cors),
+                                        Err(e)=>send_json(stream,400,&json!({"error":e}),cors),
+                                    }
+                                }
+                                Err(_)=>send_json(stream,400,&json!({"error":"还没有备用源，先添加 m3u 文件或网络地址"}),cors),
+                            }
+                        }else{
+                            match fetch_backup_url(&saved).and_then(|t|gw.set_backup(&t,&format!("网络地址 {}",saved))){
+                                Ok(n)=>send_json(stream,200,&json!({"ok":true,"count":n,"backup":gw.backup_status()}),cors),
+                                Err(e)=>send_json(stream,502,&json!({"error":format!("刷新备用源失败：{}",e)}),cors),
+                            }
+                        }
+                    }else if body["clear"].as_bool().unwrap_or(false){
+                        gw.clear_backup();
+                        { let mut c=gw.cfg.lock().unwrap();
+                          c.insert("BACKUP_M3U_URL".into(),String::new()); save_config(&c); }
+                        send_json(stream,200,&json!({"ok":true,"count":0,"backup":gw.backup_status()}),cors)
+                    }else{
+                        send_json(stream,400,&json!({"error":"需要 url、content、refresh 或 clear"}),cors)
                     }
                 }
                 "/api/probe_all"=>{
@@ -2951,6 +3455,45 @@ mod ring_tests{
             }
             Batch::Copy(v)=>{ assert_eq!(v.len(),2000); }
         }
+    }
+    #[test]
+    fn backup_parse_match_rank(){
+        let text="#EXTM3U\n#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV-1标清\nudp://239.9.9.1:1000\n#EXTINF:-1,CCTV-1高清\nrtp://239.9.9.2:2000\n#EXTINF:-1,CCTV-1 4K超高清\nudp://239.9.9.3:3000\n#EXTINF:-1,湖南卫视高清\nhttp://192.168.8.1:5140/udp/239.9.9.4:4000\n#EXTINF:-1,CCTV1高清\n#EXTVLCOPT:http-user-agent=TestUA\n#EXTVLCOPT:http-referrer=https://example.com/\nhttp://example.com/cctv1.m3u8\n#EXTINF:-1,坏行\nrtmp://example.com/x\n";
+        let rows=parse_backup_m3u(text);
+        assert_eq!(rows.len(),5);
+        // http live backup line kept, headers captured, no multicast
+        let http=rows.iter().find(|c|c.url=="http://example.com/cctv1.m3u8").unwrap();
+        assert!(http.multicast.is_empty());
+        assert!(http.headers.contains("User-Agent: TestUA"));
+        assert!(http.headers.contains("Referer: https://example.com/"));
+        let primary=vec![Channel{id:"id1".into(),name:"CCTV-1高清".into(),multicast:"239.3.1.129:8008".into(),
+            epg_name:"CCTV1".into(),..Default::default()}];
+        let hits=backup_for(&primary,&rows);
+        // same channel only, 4K backup first, then HD, then SD
+        assert_eq!(hits.iter().map(|c|if c.multicast.is_empty(){c.url.as_str()}else{c.multicast.as_str()}).collect::<Vec<_>>(),
+            vec!["239.9.9.3:3000","239.9.9.2:2000","http://example.com/cctv1.m3u8","239.9.9.1:1000"]);
+        // a backup line identical to the primary is not a backup
+        let same=parse_backup_m3u("#EXTINF:-1,CCTV-1高清\nudp://239.3.1.129:8008\n");
+        assert!(backup_for(&primary,&same).is_empty());
+        assert_eq!(backup_match_key("CCTV-1高清"),backup_match_key("CCTV1"));
+    }
+    #[test]
+    fn hls_backup_parse(){
+        // master: highest bandwidth variant wins, relative resolved
+        let master="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\nhi/index.m3u8?tok=1\n";
+        let pl=parse_hls(master,"http://example.com/live/master.m3u8");
+        assert_eq!(pl.variant.as_deref(),Some("http://example.com/live/hi/index.m3u8?tok=1"));
+        // media: sequence, segments, target, relative + absolute paths
+        let media="#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nseg100.ts\n#EXTINF:4,\n/abs/seg101.ts\n";
+        let pl=parse_hls(media,"http://example.com/live/hi/index.m3u8?tok=1");
+        assert_eq!(pl.target,4.0);
+        assert_eq!(pl.segments,vec![(100,"http://example.com/live/hi/seg100.ts".to_string()),
+            (101,"http://example.com/abs/seg101.ts".to_string())]);
+        assert!(!pl.endlist&&!pl.encrypted);
+        let enc="#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
+        let pl=parse_hls(enc,"https://example.com/x.m3u8");
+        assert!(pl.encrypted&&pl.endlist);
+        assert_eq!(resolve_url("https://a.com/p/q.m3u8","//cdn.com/s.ts"),"https://cdn.com/s.ts");
     }
     #[test]
     fn gzip_etag_negotiation(){
