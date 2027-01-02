@@ -138,6 +138,10 @@ grep -q 'rtp2httpd policy: no viewers' src/main.rs || { echo "Multicast immediat
 grep -q 'elapsed()>Duration::from_secs(20)' src/main.rs && { echo "Multicast still retains idle groups 20s"; exit 1; }
 # 有探测缓存不重测：打开/刷新只显示缓存；无缓存才自动测（不管播放）
 grep -q 'fn probe_auto_allowed(has_cache:bool)->bool{ !has_cache }' src/main.rs || { echo "Cached-probe no-retest gate missing"; exit 1; }
+# playlist/EPG gzip+ETag：Accept-Encoding 协商、If-None-Match 304、无 gzip 回退原文
+for k in 'fn send_cached' 'fn accepts_gzip' 'fn body_etag' '304 Not Modified' 'Content-Encoding","gzip' 'private, max-age=300' 'public, max-age=3600'; do
+  grep -q "$k" src/main.rs || { echo "playlist/EPG gzip+ETag missing $k"; exit 1; }
+done
 grep -q 'probe_auto_only_when_no_cache' src/main.rs || { echo "No-cache auto-probe test missing"; exit 1; }
 # 探测缓存 4 小时（全量探测与合并选线共用同一常量）
 grep -q 'PROBE_CACHE_SECS: u64 = 4\*60\*60' src/main.rs || { echo "Probe cache is not 4h"; exit 1; }

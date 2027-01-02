@@ -2131,6 +2131,80 @@ fn send(stream:&mut TcpStream,code:u32,body:&[u8],ctype:&str,extra:&[(&str,&str)
 fn send_text(s:&mut TcpStream,code:u32,body:&str,cors:&str){ send(s,code,body.as_bytes(),"text/plain; charset=utf-8",&[],cors); }
 fn send_json(s:&mut TcpStream,code:u32,v:&Value,cors:&str){ send(s,code,v.to_string().as_bytes(),"application/json; charset=utf-8",&[],cors); }
 
+// --- gzip + ETag for the two big text resources (playlist / EPG) ---
+// EPG is ~8MB of XML and the playlist ~56KB; both compress ~13x/9x.
+// Clients that send Accept-Encoding: gzip get the compressed body,
+// everyone else gets the identity body unchanged. A weak ETag over
+// the identity body covers both encodings (If-None-Match uses weak
+// comparison), so a revalidation hit answers 304 with no body.
+// Compressed bodies are cached by ETag (max 4 entries) so the 8MB
+// EPG is compressed once per content change, not once per request.
+fn accepts_gzip(req:&Req)->bool{
+    let Some(ae)=req.headers.get("accept-encoding") else{return false};
+    let mut star=false;
+    for part in ae.split(','){
+        let mut it=part.split(';');
+        let name=it.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q=1.0f32;
+        for p in it{ let p=p.trim(); if let Some(v)=p.strip_prefix("q="){ q=v.parse().unwrap_or(1.0); } }
+        if name=="gzip"{ return q>0.0; }
+        if name=="*"{ star=q>0.0; }
+    }
+    star
+}
+fn body_etag(body:&[u8])->String{
+    use sha2::Digest as _;
+    let digest=Sha256::digest(body);
+    let hex:Vec<String>=digest[..16].iter().map(|b|format!("{:02x}",b)).collect();
+    format!("W/\"{}-{}\"",hex.join(""),body.len())
+}
+fn etag_matches(if_none_match:&str,etag:&str)->bool{
+    let bare=etag.strip_prefix("W/").unwrap_or(etag);
+    if_none_match.split(',').any(|c|{
+        let c=c.trim();
+        c=="*"||c.strip_prefix("W/").unwrap_or(c)==bare
+    })
+}
+static GZIP_CACHE: Mutex<Vec<(String,Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+fn gzip_cached(etag:&str,body:&[u8])->Option<Arc<Vec<u8>>>{
+    if let Ok(mut g)=GZIP_CACHE.lock(){
+        if let Some(i)=g.iter().position(|(e,_)|e==etag){
+            let hit=g.remove(i); g.push(hit.clone()); return Some(hit.1);
+        }
+    }
+    let mut enc=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
+    if enc.write_all(body).is_err(){ return None; }
+    let gz=Arc::new(enc.finish().ok()?);
+    if gz.len()>=body.len(){ return None; }
+    if let Ok(mut g)=GZIP_CACHE.lock(){
+        g.retain(|(e,_)|e!=etag);
+        g.push((etag.to_string(),gz.clone()));
+        while g.len()>4{ g.remove(0); }
+    }
+    Some(gz)
+}
+fn send_cached(req:&Req,stream:&mut TcpStream,body:&[u8],ctype:&str,cache_control:&str,cors:&str){
+    let etag=body_etag(body);
+    if let Some(inm)=req.headers.get("if-none-match"){
+        if etag_matches(inm,&etag){
+            let mut h=format!("HTTP/1.1 304 Not Modified\r\nETag: {}\r\nCache-Control: {}\r\nVary: Accept-Encoding\r\n",etag,cache_control);
+            if !cors.is_empty(){ h.push_str(&format!("Access-Control-Allow-Origin: {}\r\n",cors)); }
+            h.push_str("\r\n");
+            let _=stream.write_all(h.as_bytes());
+            return;
+        }
+    }
+    if accepts_gzip(req){
+        if let Some(gz)=gzip_cached(&etag,body){
+            send(stream,200,&gz,ctype,&[("Content-Encoding","gzip"),("ETag",&etag),
+                ("Cache-Control",cache_control),("Vary","Accept-Encoding")],cors);
+            return;
+        }
+    }
+    send(stream,200,body,ctype,&[("ETag",&etag),("Cache-Control",cache_control),
+        ("Vary","Accept-Encoding")],cors);
+}
+
 fn handle(gw:&Arc<Gateway>,mut stream:TcpStream,client:String){
     ACTIVE_REQUESTS.fetch_add(1,Ordering::SeqCst);
     let _req_guard=scopeguard(||{ ACTIVE_REQUESTS.fetch_sub(1,Ordering::SeqCst); });
@@ -2319,7 +2393,10 @@ fn stream_get(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,path:&str
     match path{
         "/playlist.m3u"=>{
             let sym=req.query.get("symbolic").map(|v|v=="1");
-            send(stream,200,gw.playlist(&host,&token,sym).as_bytes(),"audio/x-mpegurl; charset=utf-8",&[],cors)
+            // private: a token-fetched playlist embeds the token in
+            // every channel URL, shared caches must never store it
+            send_cached(req,stream,gw.playlist(&host,&token,sym).as_bytes(),
+                "audio/x-mpegurl; charset=utf-8","private, max-age=300",cors)
         }
         "/multicast.m3u"=>send(stream,200,gw.multicast_m3u(&host,&token).as_bytes(),"audio/x-mpegurl; charset=utf-8",&[],cors),
         "/multicast.json"=>{
@@ -2329,7 +2406,9 @@ fn stream_get(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,path:&str
             send_json(stream,200,&Value::Array(rows),cors)
         }
         "/multicast.csv"=>send(stream,200,gw.multicast_csv().as_bytes(),"text/csv; charset=utf-8",&[],cors),
-        "/epg.xml"=>send(stream,200,gw.epg_xml().as_bytes(),"application/xml; charset=utf-8",&[],cors),
+        // EPG refreshes every 6h upstream; 1h cache + ETag revalidation
+        "/epg.xml"=>send_cached(req,stream,gw.epg_xml().as_bytes(),
+            "application/xml; charset=utf-8","public, max-age=3600",cors),
         "/live"=>{
             let ch=req.query.get("ch").cloned().unwrap_or_default();
             match gw.pick_live(&ch){
@@ -2872,6 +2951,37 @@ mod ring_tests{
             }
             Batch::Copy(v)=>{ assert_eq!(v.len(),2000); }
         }
+    }
+    #[test]
+    fn gzip_etag_negotiation(){
+        let mk=|ae:Option<&str>|{ let mut headers=HashMap::new();
+            if let Some(v)=ae{ headers.insert("accept-encoding".into(),v.into()); }
+            Req{method:"GET".into(),path:"/epg.xml".into(),query:HashMap::new(),headers,body:vec![],client:"127.0.0.1".into()} };
+        assert!(accepts_gzip(&mk(Some("gzip"))));
+        assert!(accepts_gzip(&mk(Some("deflate, gzip;q=0.8"))));
+        assert!(accepts_gzip(&mk(Some("*"))));
+        assert!(!accepts_gzip(&mk(Some("gzip;q=0"))));
+        assert!(!accepts_gzip(&mk(Some("gzip;q=0, *"))));
+        assert!(!accepts_gzip(&mk(Some("deflate"))));
+        assert!(!accepts_gzip(&mk(None)));
+        // ETag stable per body, changes with body, weak comparison
+        let body=b"<tv><channel id=\"x\"/></tv>".repeat(100);
+        let etag=body_etag(&body);
+        assert_eq!(etag,body_etag(&body));
+        assert_ne!(etag,body_etag(b"other"));
+        assert!(etag_matches(&etag,&etag));
+        assert!(etag_matches(etag.strip_prefix("W/").unwrap(),&etag));
+        assert!(etag_matches(&format!("\"nope\", {}",etag),&etag));
+        assert!(etag_matches("*",&etag));
+        assert!(!etag_matches("\"nope\"",&etag));
+        // gzip round-trips to the identity body and actually shrinks it
+        let gz=gzip_cached(&etag,&body).unwrap();
+        assert!(gz.len()<body.len());
+        let mut dec=flate2::read::GzDecoder::new(&gz[..]);
+        let mut out=Vec::new(); dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out,body);
+        // second call is the cached copy
+        assert!(Arc::ptr_eq(&gz,&gzip_cached(&etag,&body).unwrap()));
     }
     #[test]
     fn logo_local_first_url_and_name_guard(){
