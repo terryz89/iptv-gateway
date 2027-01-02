@@ -9,9 +9,17 @@
 var API = location.protocol + '//' + location.hostname + ':7090';
 
 function apiGet(path) {
-	return fetch(API + path).then(function(r) {
+	/* 超时必备：fetch 无超时时服务忙/重启会让载入无限挂起，
+	 * 表单一直空着（保存保护已禁止未载入保存，这里让重试能发生）。 */
+	var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+	var timer = ctl ? setTimeout(function() { ctl.abort(); }, 6000) : null;
+	return fetch(API + path, ctl ? { signal: ctl.signal } : undefined).then(function(r) {
+		if (timer) clearTimeout(timer);
 		if (!r.ok) throw new Error('HTTP ' + r.status);
 		return r.json();
+	}).catch(function(e) {
+		if (timer) clearTimeout(timer);
+		throw e;
 	});
 }
 
@@ -319,6 +327,14 @@ return view.extend({
 		]);
 
 		var lastCfg = {};
+		/* 保存保护：配置未载入前禁止保存，防空表单覆盖账号配置 */
+		var cfgLoaded = false;
+		var saveBtn = null, tokenBtn = null;
+		function setCfgLoaded() {
+			cfgLoaded = true;
+			if (saveBtn) saveBtn.disabled = false;
+			if (tokenBtn) tokenBtn.disabled = false;
+		}
 		function updateSub(c) {
 			lastCfg = Object.assign({}, lastCfg, c || {});
 			if (inputs.TOKEN && document.activeElement !== inputs.TOKEN &&
@@ -327,6 +343,23 @@ return view.extend({
 		}
 		function withMode(c) {
 			return Object.assign({}, c, { TOKEN_MODE: c.TOKEN_MODE || 'content' });
+		}
+
+		var fieldDirty = {};
+		FIELDS.forEach(function(f) {
+			inputs[f[0]].addEventListener('input', function() { fieldDirty[f[0]] = true; });
+		});
+		function fillFields(c) {
+			FIELDS.forEach(function(f) {
+				if (fieldDirty[f[0]] || document.activeElement === inputs[f[0]]) return;
+				if (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') {
+					inputs[f[0]].value = '';
+					var isSet = f[0] === 'PASS' ? c.pass_set : c.admin_pass_set;
+					inputs[f[0]].placeholder = isSet ? '已设置，留空不修改' : '未设置';
+				} else {
+					inputs[f[0]].value = c[f[0]] || '';
+				}
+			});
 		}
 
 		function refresh(attempt) {
@@ -357,20 +390,13 @@ return view.extend({
 				fillSettings(c);
 				if (!enabledDirty)
 					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
-				FIELDS.forEach(function(f) {
-					if (f[0] === 'PASS' || f[0] === 'ADMIN_PASS') {
-						inputs[f[0]].value = '';
-						var isSet = f[0] === 'PASS' ? c.pass_set : c.admin_pass_set;
-					inputs[f[0]].placeholder = isSet ? '已设置，留空不修改' : '未设置';
-					} else {
-						inputs[f[0]].value = c[f[0]] || '';
-					}
-				});
+				fillFields(c);
+				setCfgLoaded();
 			}).catch(function(e) {
-				if (attempt < 5) {
-					setTimeout(function() { refresh(attempt + 1); }, 2000);
-					return;
-				}
+				/* 不放弃重试：服务重启/忙时载入失败，表单保持未载入
+				 * 状态（保存禁用），直到载入成功为止。 */
+				setTimeout(function() { refresh(attempt + 1); }, attempt < 5 ? 2000 : 5000);
+				if (attempt < 5) return;
 				statusBox.innerHTML = '';
 				statusBox.appendChild(E('h3', {}, [ _('状态') ]));
 				statusBox.appendChild(E('p', {}, [
@@ -443,9 +469,14 @@ return view.extend({
 			]),
 			E('div', { 'style': 'margin:0.5em 0 1em 0.2em' }, [ ghLink ]),
 			E('div', { 'class': 'cbi-page-actions' }, [
-				E('button', {
+				(saveBtn = E('button', {
 					'class': 'btn cbi-button cbi-button-apply',
+					'disabled': 'disabled',
 					'click': function() {
+						if (!cfgLoaded) {
+							ui.addNotification(null, E('p', '配置尚未载入，禁止保存，请稍候或刷新页面。'), 'error');
+							return;
+						}
 						apiPost('/api/config', collect()).then(function(r) {
 							enabledDirty = false;
 							ifaceDirty = {};
@@ -459,11 +490,16 @@ return view.extend({
 							ui.addNotification(null, E('p', '保存失败：' + e.message), 'error');
 						});
 					}
-				}, [ '保存并应用' ]),
+				}, [ '保存并应用' ])),
 				' ',
-				E('button', {
+				(tokenBtn = E('button', {
 					'class': 'btn cbi-button',
+					'disabled': 'disabled',
 					'click': function() {
+						if (!cfgLoaded) {
+							ui.addNotification(null, E('p', '配置尚未载入，禁止保存，请稍候或刷新页面。'), 'error');
+							return;
+						}
 						var b = collect();
 						b.TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(16)))
 							.map(function(x) { return x.toString(16).padStart(2, '0'); }).join('');
@@ -480,7 +516,7 @@ return view.extend({
 							ui.addNotification(null, E('p', '生成失败：' + e.message), 'error');
 						});
 					}
-				}, [ '生成新令牌并保存' ]),
+				}, [ '生成新令牌并保存' ])),
 				' ',
 				E('button', {
 					'class': 'btn cbi-button',
@@ -511,6 +547,10 @@ return view.extend({
 				updateSub(withMode(c));
 				fillIfaces(c);
 				fillSettings(c);
+				/* 轮询也补填账号字段：初次 refresh 失败时，
+				 * 账号表单不再永远空着。 */
+				fillFields(c);
+				setCfgLoaded();
 				if (!enabledDirty)
 					enabledInput.checked = String(c.ENABLED == null ? '1' : c.ENABLED) !== '0';
 			}).catch(function() {});

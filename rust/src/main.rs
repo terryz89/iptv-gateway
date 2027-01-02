@@ -684,6 +684,13 @@ fn merge_channels(channels:&[Channel])->Vec<(Channel,Vec<Channel>)>{
     merged.sort_by_key(|(_,cands)| cands.iter().map(|c|c.number).min().unwrap_or(9999));
     merged
 }
+fn normalize_mac(raw:&str)->String{
+    let hex:Vec<char>=raw.chars().filter(|c|c.is_ascii_hexdigit()).collect();
+    if hex.len()==12{
+        (0..6).map(|i|format!("{}{}",hex[2*i],hex[2*i+1]).to_uppercase())
+            .collect::<Vec<_>>().join(":")
+    }else{ raw.trim().to_string() }
+}
 fn normalize_channels(raw:&Value)->Vec<Channel>{
     let mut out=Vec::new();
     if let Some(arr)=raw.as_array(){
@@ -851,6 +858,10 @@ impl Operator{
     fn new(cfg:Cfg)->Self{ Operator{cfg,client:HttpClient::default(),token:Mutex::new(None),channels:Mutex::new(Vec::new()),
         signed:Mutex::new(HashMap::new()),login_at:Mutex::new(0),last_error:Mutex::new(String::new()),login_lock:Mutex::new(()),failed_at:Mutex::new(None)} }
     fn configured(&self)->bool{ ["USERID","PASS","STBID","MAC"].iter().all(|k|self.cfg.get(*k).map(|v|!v.is_empty()).unwrap_or(false)) }
+    // 运营商 authenticator 里的 MAC 必须是冒号格式；无冒号 12 位
+    // 会被判「账号已绑定其他机顶盒」(91007)。统一规范化，
+    // 配置里填哪种都能登录。
+    fn mac(&self)->String{ normalize_mac(&self.cfg.get("MAC").cloned().unwrap_or_default()) }
     fn iface(&self)->String{ self.cfg.get("UPSTREAM_IFACE").cloned().unwrap_or_default() }
     fn authenticator(&self,encry:&str)->String{
         let pass=self.cfg.get("PASS").cloned().unwrap_or_default();
@@ -858,7 +869,7 @@ impl Operator{
         let stb_ip=self.cfg.get("STB_IP").filter(|v|!v.is_empty()).cloned().unwrap_or_else(||iface_ipv4(&self.iface()));
         let plain=format!("12345678${}${}${}${}${}$$CTC",encry,
             self.cfg.get("USERID").cloned().unwrap_or_default(),self.cfg.get("STBID").cloned().unwrap_or_default(),
-            stb_ip,self.cfg.get("MAC").cloned().unwrap_or_default());
+            stb_ip,self.mac());
         // 3DES-ECB PKCS7
         let kb=key.as_bytes();
         let cipher=des::TdesEde3::new_from_slice(&kb[..24]).unwrap();
@@ -885,7 +896,10 @@ impl Operator{
         let enc=r["encryToken"].as_str().ok_or("no encryToken")?.to_string();
         let r=self.post(&format!("{}/bj_stb/V1/STB/userAuthenticator",auth),
             json!({"action":"Login","userID":uid,"authenticator":self.authenticator(&enc)}),&[])?;
-        let token=r["userToken"].as_str().ok_or("no userToken")?.to_string();
+        let token=r["userToken"].as_str().ok_or_else(||format!(
+            "userAuthenticator 失败 returnCode={} {}",
+            r["returnCode"].as_i64().map(|c|c.to_string()).unwrap_or_else(||"?".into()),
+            r["errorMsg"].as_str().unwrap_or("no userToken")))?.to_string();
         let tl=self.post(&format!("{}/EPGServices/TerminalLogin?userID={}",epg,pct_encode(&uid)),
             json!({"action":"Login","userID":uid}),&[])?;
         let enc2=tl["data"]["encryToken"].as_str().ok_or("no TerminalLogin encryToken")?.to_string();
@@ -2909,7 +2923,17 @@ fn relay_play(gw:&Arc<Gateway>,stream:&mut TcpStream,key:&str,cors:&str,client:&
         }
         let Some((a,p))=parse_multicast(&c.multicast) else{continue};
         let Ok(mut cursor)=gw.hub.subscribe(&a,p) else{continue};
-        if !cursor.wait_first(Duration::from_secs(4)){
+        // No-data budget: rtp2httpd's HTTP proxy gives up after
+        // ~3s waiting for upstream headers, so primary lines must
+        // fail over to unicast within that window (measured:
+        // gateway TTFB was 4.1s, rtp2httpd 503 at 3.0s). Normal
+        // multicast TTFB measured 0.005-0.07s; split a 1.5s
+        // budget across primary lines, leaving margin for the
+        // signed-URL fetch. Backup lines keep 4s.
+        let wait=if idx<primary_count{
+            Duration::from_secs_f64((1.5/primary_count as f64).max(0.6))
+        }else{Duration::from_secs(4)};
+        if !cursor.wait_first(wait){
             gw.live_probe.lock().unwrap().insert(c.multicast.clone(),(Instant::now(),false));
             log(&format!("play failover: {} {} {} no data, next line",tier,c.name,c.multicast)); continue;
         }
@@ -3325,7 +3349,11 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                             if let Some(v)=body.get(k){
                                 if v.is_null(){continue;}
                                 let mut value=match v{ Value::String(s)=>s.trim().to_string(), _=>v.to_string() };
-                                if (k=="PASS"||k=="ADMIN_PASS")&&value.is_empty(){continue;}
+                                // 保存保护：账号类字段留空保留原值（同密码逻辑），
+                                // 防表单未载入时空表单覆盖已配置账号/令牌/接口/端口。
+                                if value.is_empty()&&["PASS","ADMIN_PASS","USERID","STBID","MAC",
+                                    "TOKEN","ADMIN_USER","UPSTREAM_IFACE","PORT","LISTEN"].contains(&k)
+                                    &&c.get(k).map(|s|!s.is_empty()).unwrap_or(false){continue;}
                                 if ["ENABLED","MERGE_CHANNELS","SYMBOLIC_PLAY","ZEROCOPY"].contains(&k){
                                     value=if ["1","true","yes","on"].contains(&value.to_lowercase().as_str()){"1".into()}else{"0".into()};
                                 }
@@ -3339,6 +3367,7 @@ fn route_post(gw:&Arc<Gateway>,req:&Req,stream:&mut TcpStream,cfg:&Cfg,cors:&str
                                     "LOG_LEVEL"=>if ["error","warn","info","debug"].contains(&value.to_lowercase().as_str()){value.to_lowercase()}else{"info".into()},
                                     "TOKEN_MODE"=>if value.to_lowercase()=="link"{"link".into()}else{"content".into()},
                                     "MCAST_IFACE"|"FCC_IFACE"|"RTSP_IFACE"|"MULTICAST_IFACE"|"UPSTREAM_IFACE"=>if valid_iface_name(&value){value}else{String::new()},
+                                    "MAC"=>normalize_mac(&value),
                                     _=>value,
                                 };
                                 c.insert(k.into(),value);
@@ -3654,6 +3683,13 @@ mod ring_tests{
             packets:AtomicU64::new(0),bytes:AtomicU64::new(0),dropped:AtomicU64::new(0),
             started:Instant::now(),last_client:Mutex::new(Instant::now()),
             stop:AtomicBool::new(false),alive:AtomicBool::new(true),ever_client:AtomicBool::new(true),sample:Mutex::new((Instant::now(),0))})
+    }
+    #[test]
+    fn mac_normalized_to_colon_format(){
+        assert_eq!(normalize_mac("aabbccddeeff"),"AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac("AA:BB:CC:DD:EE:FF"),"AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac("aa-bb-cc-dd-ee-ff"),"AA:BB:CC:DD:EE:FF");
+        assert_eq!(normalize_mac(""),"");
     }
     #[test]
     fn wrap_read_correct(){

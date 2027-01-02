@@ -75,6 +75,18 @@ grep -q '<h2>IPTV Gateway 状态' assets/admin_html.html && \
 # 状态卡下不再显示版本/上游接口/直播/回看/令牌一行
 grep -q 'statusline\|上游接口.*直播.*回看.*令牌' assets/admin_html.html && \
   { echo "Web status card still has version/upstream/mode/token line"; exit 1; }
+# 项目地址：GitHub 图标+v版本号链接（LuCI 与 Web 页脚）
+for k in ghLink; do grep -q "$k" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing GitHub version link $k"; exit 1; }; done
+grep -q 'class="ghlink" href="https://github.com/terryz89/iptv-gateway"' assets/admin_html.html || { echo "Web page missing GitHub link"; exit 1; }
+grep -q 'id="ghver"' assets/admin_html.html || { echo "Web page missing version next to GitHub icon"; exit 1; }
+grep -q '}, \[ ghVer \]);' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing version next to GitHub icon"; exit 1; }
+grep -q "'版本 ' + s.version" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && { echo "LuCI status line still shows version"; exit 1; }
+# GitHub 链接悬停变色（LuCI mouseover + Web .ghlink:hover）
+grep -q "ghLink.addEventListener('mouseover'" "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI GitHub link missing hover color"; exit 1; }
+grep -q '.ghlink:hover{color:#000' assets/admin_html.html || { echo "Web GitHub link missing hover color"; exit 1; }
+# 保存保护：配置未载入禁止保存（防空表单覆盖账号）
+grep -q 'cfgLoaded' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing cfgLoaded save guard"; exit 1; }
+grep -q '配置尚未载入，禁止保存' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || { echo "LuCI missing save-guard message"; exit 1; }
 grep -q '/api/poll' assets/admin_html.html || \
   { echo "Web status card does not read merged /api/poll"; exit 1; }
 grep -q 'rtp2httpd 状态\|rtp2httpd_status' assets/admin_html.html src/main.rs && \
@@ -91,18 +103,48 @@ done
 grep -q '已连接到 rtp2httpd' assets/admin_html.html && \
   { echo "Status hero still says connected to rtp2httpd"; exit 1; }
 # 订阅地址在状态卡上面；内网订阅/公网订阅用语，全界面不再「内网使用/公网使用」
-grep -q '>内网订阅<' assets/admin_html.html && grep -q '>公网订阅<' assets/admin_html.html || \
-  { echo "Subscription wording is not 内网订阅/公网订阅"; exit 1; }
+for k in 内网订阅 公网订阅 网关订阅 组播订阅 直播订阅; do
+  grep -q ">$k<" assets/admin_html.html || \
+    { echo "Subscription group/row missing $k (two groups: 内网/公网, each 组播/直播)"; exit 1; }
+done
 grep -q '内网使用\|公网使用' assets/admin_html.html assets/setup_html.html assets/login_html.html \
   "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
   { echo "Subscription wording still 内网使用/公网使用"; exit 1; }
 grep -q '家里用\|公网用（' assets/admin_html.html && \
   { echo "Subscription wording still 家里用/公网用"; exit 1; }
-# LuCI 订阅用语：内网订阅/公网订阅，不再「家里订阅」
-grep -q '内网订阅：' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" || \
-  { echo "LuCI subscription wording is not 内网订阅"; exit 1; }
-grep -q '家里订阅' "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
-  { echo "LuCI subscription wording still 家里订阅"; exit 1; }
+grep -q 'unicast.m3u?download=1\|>导出</button>' assets/admin_html.html && \
+  { echo "Subscription export button still present"; exit 1; }
+# 订阅大框：内网/公网大项在左，组播/直播上下排列，无小框、两行中间有横线
+for k in subgroup subgroup-head subgroup-rows subline; do
+  grep -q "$k" assets/admin_html.html || \
+    { echo "Subscription big-box layout missing $k"; exit 1; }
+done
+[ "$(grep -c 'class="subgroup"' assets/admin_html.html)" -eq 2 ] || \
+  { echo "Subscription big-box count is not 2"; exit 1; }
+[ "$(grep -c 'class="subline"' assets/admin_html.html)" -eq 6 ] || \
+  { echo "Subscription subline count is not 6"; exit 1; }
+grep -q '网关订阅：组播优先，无流自动切单播（闭眼选它）。\|组播优先，无流自动切单播（闭眼选它）' assets/admin_html.html || \
+  { echo "Gateway subscription note missing"; exit 1; }
+grep -q 'class="subhead"' assets/admin_html.html && \
+  { echo "Subscription heading still outside big box"; exit 1; }
+grep -q '^\.subline{[^}]*border:' assets/admin_html.html && \
+  { echo "Subscription sublines still have small-box border"; exit 1; }
+grep -q '\.subgroup-rows \.subline+\.subline{border-top:1px solid #e3ebf4}' assets/admin_html.html || \
+  { echo "Subscription divider line between 组播/直播 missing"; exit 1; }
+# 大框长度不变（不收窄）、三行高度为 EPG 框（56px）的 2.25 倍（126px）
+grep -q 'max-width:1040px' assets/admin_html.html && \
+  { echo "Subscription big box length narrowed (must stay full length)"; exit 1; }
+grep -q 'min-height:56px' assets/admin_html.html || \
+  { echo "EPG box height is not 56px"; exit 1; }
+grep -q 'height:126px' assets/admin_html.html || \
+  { echo "Subscription big box height is not 2.25x EPG box"; exit 1; }
+# 复制按钮右边缘对齐：大框右内边距与 EPG 框同为 18px
+grep -q 'padding:0 18px 0 14px' assets/admin_html.html || \
+  { echo "Subscription copy buttons not right-aligned with EPG (18px)"; exit 1; }
+# LuCI 状态区不显示订阅行（订阅只在 Web 页）
+grep -q 'iptv-lan-gw-sub\|iptv-lan-mcast-sub\|iptv-ext-uni-sub\|iptv-epg-sub' \
+  "$WORK/payload/www/luci-static/resources/view/iptv-gateway.js" && \
+  { echo "LuCI status still shows subscription rows"; exit 1; }
 [ "$(grep -n '订阅地址' assets/admin_html.html | head -1 | cut -d: -f1)" -lt "$(grep -n '<h2>频道</h2>' assets/admin_html.html | head -1 | cut -d: -f1)" ] || \
   { echo "Subscription card is not above channel card"; exit 1; }
 grep -q '<h2>状态</h2>' assets/admin_html.html && \
